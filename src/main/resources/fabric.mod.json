@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "jernclient",
+  "version": "${version}",
+  "name": "JernClient Premium",
+  "description": "JERNCLIENT PREMIUM - Built Different. One edition, every feature.",
+  "authors": ["JernClient"],
+  "license": "All-Rights-Reserved",
+  "icon": "assets/jernclient/icon.png",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.jernclient.JernClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
