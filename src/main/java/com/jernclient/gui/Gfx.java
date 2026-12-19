@@ -58,6 +58,29 @@ public final class Gfx {
         text(c, s, cx - width(s) / 2, y, color);
     }
 
+
+    /** Filled rounded rectangle (corner radius in GUI pixels). */
+    public static void roundRect(DrawContext c, int x, int y, int w, int h, int r, int color) {
+        r = Math.max(0, Math.min(r, Math.min(w, h) / 2));
+        if (r == 0) { rect(c, x, y, w, h, color); return; }
+        rect(c, x, y + r, w, h - 2 * r, color);
+        for (int i = 0; i < r; i++) {
+            double dy = r - i - 0.5;
+            int inset = r - (int) Math.round(Math.sqrt(r * r - dy * dy));
+            rect(c, x + inset, y + i, w - 2 * inset, 1, color);
+            rect(c, x + inset, y + h - 1 - i, w - 2 * inset, 1, color);
+        }
+    }
+
+    /** Thin V-shaped chevron used for collapse arrows. */
+    public static void chevron(DrawContext c, int cx, int cy, boolean down, int color) {
+        for (int i = 0; i < 4; i++) {
+            int row = down ? cy - 2 + i : cy + 1 - i;
+            rect(c, cx - 3 + i, row, 2, 1, color);
+            rect(c, cx + 2 - i, row, 2, 1, color);
+        }
+    }
+
     /** Small solid triangle used for collapse arrows. */
     public static void triangle(DrawContext c, int cx, int cy, boolean down, int color) {
         for (int i = 0; i < 4; i++) {

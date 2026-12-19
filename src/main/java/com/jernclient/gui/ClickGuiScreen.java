@@ -34,10 +34,11 @@ import java.util.*;
  * keyPressed(KeyInput) and charTyped(CharInput).
  */
 public final class ClickGuiScreen extends Screen {
-    private static final int PW = 112, HEADER_H = 18, ROW_H = 14, SET_H = 13, MAX_CONTENT = 220;
-    private static final int TAB_W = 64, TAB_H = 18;
-    private static final int SEARCH_W = 160, SEARCH_H = 16;
+    private static final int PW = 124, HEADER_H = 22, ROW_H = 16, SET_H = 14, MAX_CONTENT = 230;
+    private static final int TAB_W = 70, TAB_H = 20;
+    private static final int SEARCH_W = 170, SEARCH_H = 18;
     private static final Object GUI_KEY_TARGET = new Object();
+    private static final int[] DEFAULT_Y = {54, 34, 74, 44};
 
     private enum Tab {
         PANELS("Panels"), STATS("Stats"), CONFIG("Config");
@@ -96,8 +97,8 @@ public final class ClickGuiScreen extends Screen {
         for (Category c : ModuleManager.activeCategories()) {
             Panel p = new Panel(c);
             if (p.st.x < 0) {
-                p.st.x = 12 + i * (PW + 10);
-                p.st.y = 40;
+                p.st.x = 14 + i * (PW + 14);
+                p.st.y = DEFAULT_Y[i % DEFAULT_Y.length];
             }
             p.open.snap(p.st.collapsed ? 0f : 1f);
             panels.add(p);
@@ -146,13 +147,15 @@ public final class ClickGuiScreen extends Screen {
 
     private void renderSearch(DrawContext ctx) {
         int x = searchX(), y = 10;
-        Gfx.rect(ctx, x, y, SEARCH_W, SEARCH_H, Theme.alpha(Theme.BG_SECOND, 0.95f));
-        Gfx.border(ctx, x, y, SEARCH_W, SEARCH_H, searchFocused ? Theme.ELECTRIC : Theme.BORDER);
+        Gfx.roundRect(ctx, x - 1, y - 1, SEARCH_W + 2, SEARCH_H + 2, 5,
+                searchFocused ? Theme.alpha(Theme.ELECTRIC, 0.85f) : Theme.alpha(Theme.BORDER, 0.9f));
+        Gfx.roundRect(ctx, x, y, SEARCH_W, SEARCH_H, 4, Theme.alpha(Theme.PANEL, 0.97f));
+        int ty = y + (SEARCH_H - 8) / 2;
         if (query.isEmpty() && !searchFocused) {
-            Gfx.text(ctx, "Search modules...", x + 5, y + 4, Theme.MUTED);
+            Gfx.text(ctx, "Search modules...", x + 8, ty, Theme.MUTED);
         } else {
             String shown = query + (searchFocused && (System.currentTimeMillis() / 500) % 2 == 0 ? "_" : "");
-            Gfx.text(ctx, shown, x + 5, y + 4, Theme.WHITE);
+            Gfx.text(ctx, shown, x + 8, ty, Theme.WHITE);
         }
     }
 
@@ -164,7 +167,7 @@ public final class ClickGuiScreen extends Screen {
 
     private void layoutPanel(Panel p, String q) {
         List<Row> rows = new ArrayList<>();
-        int y = 0;
+        int y = 3;
         for (Module m : ModuleManager.byCategory(p.cat)) {
             if (!q.isEmpty() && !m.name().toLowerCase(Locale.ROOT).contains(q)
                     && !m.description().toLowerCase(Locale.ROOT).contains(q)) continue;
@@ -180,7 +183,7 @@ public final class ClickGuiScreen extends Screen {
             }
         }
         p.rows = rows;
-        p.contentH = y;
+        p.contentH = y + 4;
     }
 
     private boolean panelVisible(Panel p) {
@@ -212,18 +215,17 @@ public final class ClickGuiScreen extends Screen {
         int total = HEADER_H + shown;
         p.scroll = Math.max(0, Math.min(p.scroll, Math.max(0, p.contentH - vis)));
 
-        Gfx.glow(ctx, x, y, PW, total, Theme.ELECTRIC);
-        Gfx.rect(ctx, x, y, PW, total, Theme.alpha(Theme.PANEL, 0.96f));
-        Gfx.gradient(ctx, x, y, PW, HEADER_H, Theme.ELEVATED, Theme.PANEL);
-        Gfx.rect(ctx, x, y + HEADER_H - 1, PW, 1, Theme.alpha(Theme.ELECTRIC, 0.55f));
-        Gfx.border(ctx, x, y, PW, total, Theme.BORDER);
+        // soft shadow, thin accent outline, rounded body
+        Gfx.roundRect(ctx, x + 1, y + 3, PW, total, 7, 0x59000000);
+        Gfx.roundRect(ctx, x - 1, y - 1, PW + 2, total + 2, 8, Theme.alpha(Theme.ELECTRIC, 0.20f));
+        Gfx.roundRect(ctx, x, y, PW, total, 7, Theme.alpha(Theme.PANEL, 0.96f));
 
-        // category badge (letter placeholder until icon art exists), title, collapse arrow
-        Gfx.rect(ctx, x + 5, y + 4, 10, 10, Theme.alpha(Theme.PRIMARY, 0.25f));
-        Gfx.border(ctx, x + 5, y + 4, 10, 10, Theme.PRIMARY);
-        Gfx.textCentered(ctx, p.cat.badge, x + 10, y + 5, Theme.ELECTRIC);
-        Gfx.text(ctx, p.cat.title, x + 19, y + 5, Theme.WHITE);
-        Gfx.triangle(ctx, x + PW - 10, y + 8, !p.st.collapsed, Theme.SILVER);
+        // header: icon badge, title, chevron
+        Gfx.roundRect(ctx, x + 6, y + 5, 12, 12, 3, Theme.alpha(Theme.PRIMARY, 0.30f));
+        Gfx.textCentered(ctx, p.cat.badge, x + 12, y + 7, Theme.ELECTRIC);
+        Gfx.text(ctx, p.cat.title, x + 23, y + 7, Theme.WHITE);
+        Gfx.chevron(ctx, x + PW - 12, y + 11, !p.st.collapsed, Theme.SILVER);
+        if (shown > 0) Gfx.rect(ctx, x + 6, y + HEADER_H - 1, PW - 12, 1, Theme.alpha(Theme.BORDER, 0.8f));
 
         if (shown <= 0) return;
         int top = y + HEADER_H;
@@ -245,7 +247,7 @@ public final class ClickGuiScreen extends Screen {
             float ratio = vis / (float) p.contentH;
             int barH = Math.max(10, Math.round(shown * ratio));
             int barY = top + Math.round((shown - barH) * (p.scroll / (p.contentH - vis)));
-            Gfx.rect(ctx, x + PW - 3, barY, 2, barH, Theme.alpha(Theme.ELECTRIC, 0.6f));
+            Gfx.roundRect(ctx, x + PW - 4, barY, 2, barH, 1, Theme.alpha(Theme.ELECTRIC, 0.6f));
         }
     }
 
@@ -264,48 +266,49 @@ public final class ClickGuiScreen extends Screen {
         Module m = r.module();
         m.highlight().set(m.enabled() ? 1f : 0f);
         float on = m.highlight().get();
-        int x = px + 1, w = PW - 2;
+        int x = px + 4, w = PW - 8, h = ROW_H - 2;
 
-        if (hov) Gfx.rect(ctx, x, ry, w, ROW_H, Theme.alpha(Theme.WHITE, 0.05f));
-        Gfx.rect(ctx, x, ry, w, ROW_H, Theme.alpha(Theme.ELECTRIC, 0.16f * on));
-        Gfx.rect(ctx, x, ry, 2, ROW_H, Theme.alpha(Theme.ELECTRIC, on));
-        Gfx.text(ctx, m.name(), x + 7, ry + 3, Theme.lerp(Theme.MUTED, Theme.WHITE, on));
+        if (hov) Gfx.roundRect(ctx, x, ry + 1, w, h, 4, Theme.alpha(Theme.WHITE, 0.07f));
+        if (on > 0.01f) Gfx.roundRect(ctx, x, ry + 1, w, h, 4, Theme.alpha(Theme.PRIMARY, 0.92f * on));
+        Gfx.text(ctx, m.name(), x + 6, ry + 4, Theme.lerp(Theme.SILVER, Theme.WHITE, on));
 
-        // enabled indicator
-        Gfx.rect(ctx, x + w - 8, ry + 5, 4, 4, Theme.lerp(Theme.BORDER, Theme.ELECTRIC, on));
-        // settings indicator
-        int dot = p.expanded.contains(m) ? Theme.ELECTRIC : Theme.MUTED;
-        for (int i = 0; i < 3; i++) Gfx.rect(ctx, x + w - 20 + i * 3, ry + 6, 1, 2, dot);
+        boolean expanded = p.expanded.contains(m);
+        if (m.key() >= 0) {
+            Gfx.textRight(ctx, KeyNames.name(m.key()), x + w - 5, ry + 4, Theme.lerp(Theme.MUTED, Theme.WHITE, on));
+        } else if (hov || expanded) {
+            int dot = expanded ? Theme.ELECTRIC : Theme.lerp(Theme.MUTED, Theme.WHITE, on);
+            for (int i = 0; i < 3; i++) Gfx.rect(ctx, x + w - 15 + i * 3, ry + 7, 1, 2, dot);
+        }
     }
 
     private void renderSettingRow(DrawContext ctx, Row r, int px, int ry, boolean hov) {
         Setting<?> s = r.setting();
-        int x = px + 1, w = PW - 2;
-        Gfx.rect(ctx, x, ry, w, SET_H, Theme.alpha(Theme.BG_SECOND, hov ? 0.9f : 0.7f));
+        int x = px + 4, w = PW - 8;
+        Gfx.roundRect(ctx, x, ry, w, SET_H, 3, Theme.alpha(Theme.BG_SECOND, hov ? 0.95f : 0.75f));
 
         if (s instanceof BoolSetting b) {
             b.anim.set(b.get() ? 1f : 0f);
             float t = b.anim.get();
-            Gfx.text(ctx, b.name(), x + 7, ry + 3, Theme.SILVER);
-            int tx = x + w - 20, ty = ry + 3;
-            Gfx.rect(ctx, tx, ty, 14, 7, Theme.lerp(Theme.BORDER, Theme.PRIMARY, t));
-            Gfx.rect(ctx, tx + 1 + Math.round(7 * t), ty + 1, 5, 5, Theme.WHITE);
+            Gfx.text(ctx, b.name(), x + 5, ry + 3, Theme.SILVER);
+            int tx = x + w - 22, ty = ry + 3;
+            Gfx.roundRect(ctx, tx, ty, 17, 8, 4, Theme.lerp(Theme.BORDER, Theme.PRIMARY, t));
+            Gfx.roundRect(ctx, tx + 1 + Math.round(9 * t), ty + 1, 6, 6, 3, Theme.WHITE);
         } else if (s instanceof NumberSetting n) {
-            int fillW = (int) Math.round((w - 8) * n.ratio());
-            Gfx.rect(ctx, x + 4, ry + SET_H - 3, w - 8, 2, Theme.BORDER);
-            Gfx.rect(ctx, x + 4, ry + SET_H - 3, fillW, 2, Theme.ELECTRIC);
-            Gfx.text(ctx, n.name(), x + 7, ry + 1, Theme.SILVER);
+            int barW = w - 10;
+            Gfx.roundRect(ctx, x + 5, ry + SET_H - 4, barW, 2, 1, Theme.BORDER);
+            Gfx.roundRect(ctx, x + 5, ry + SET_H - 4, Math.max(2, (int) Math.round(barW * n.ratio())), 2, 1, Theme.ELECTRIC);
+            Gfx.text(ctx, n.name(), x + 5, ry + 1, Theme.SILVER);
             Gfx.textRight(ctx, n.display(), x + w - 5, ry + 1, Theme.ELECTRIC);
         } else if (s instanceof ModeSetting md) {
-            Gfx.text(ctx, md.name(), x + 7, ry + 3, Theme.SILVER);
+            Gfx.text(ctx, md.name(), x + 5, ry + 3, Theme.SILVER);
             Gfx.textRight(ctx, md.get(), x + w - 5, ry + 3, Theme.ELECTRIC);
         }
     }
 
     private void renderBindRow(DrawContext ctx, Row r, int px, int ry, boolean hov) {
-        int x = px + 1, w = PW - 2;
-        Gfx.rect(ctx, x, ry, w, SET_H, Theme.alpha(Theme.BG_SECOND, hov ? 0.9f : 0.7f));
-        Gfx.text(ctx, "Bind", x + 7, ry + 3, Theme.SILVER);
+        int x = px + 4, w = PW - 8;
+        Gfx.roundRect(ctx, x, ry, w, SET_H, 3, Theme.alpha(Theme.BG_SECOND, hov ? 0.95f : 0.75f));
+        Gfx.text(ctx, "Bind", x + 5, ry + 3, Theme.SILVER);
         boolean wait = listening == r.module();
         Gfx.textRight(ctx, wait ? "press a key..." : "[" + KeyNames.name(r.module().key()) + "]",
                 x + w - 5, ry + 3, wait ? Theme.BRIGHT : Theme.ELECTRIC);
@@ -356,10 +359,9 @@ public final class ClickGuiScreen extends Screen {
     // -- config / about
 
     private void card(DrawContext ctx, int x, int y, int w, int h) {
-        Gfx.glow(ctx, x, y, w, h, Theme.ELECTRIC);
-        Gfx.rect(ctx, x, y, w, h, Theme.alpha(Theme.PANEL, 0.97f));
-        Gfx.border(ctx, x, y, w, h, Theme.BORDER);
-        Gfx.rect(ctx, x + 1, y, w - 2, 1, Theme.alpha(Theme.ELECTRIC, 0.7f));
+        Gfx.roundRect(ctx, x + 1, y + 3, w, h, 9, 0x59000000);
+        Gfx.roundRect(ctx, x - 1, y - 1, w + 2, h + 2, 10, Theme.alpha(Theme.ELECTRIC, 0.20f));
+        Gfx.roundRect(ctx, x, y, w, h, 9, Theme.alpha(Theme.PANEL, 0.97f));
     }
 
     private void renderConfig(DrawContext ctx, int mx, int my) {
@@ -428,8 +430,8 @@ public final class ClickGuiScreen extends Screen {
         boolean hov = Gfx.in(mx, my, x, y, w, h);
         int bg = active ? Theme.alpha(Theme.PRIMARY, 0.4f)
                 : hov ? Theme.ELEVATED : Theme.alpha(Theme.BG_SECOND, 0.95f);
-        Gfx.rect(ctx, x, y, w, h, bg);
-        Gfx.border(ctx, x, y, w, h, active ? Theme.ELECTRIC : hov ? Theme.BRIGHT : Theme.BORDER);
+        Gfx.roundRect(ctx, x - 1, y - 1, w + 2, h + 2, 5, active ? Theme.ELECTRIC : hov ? Theme.BRIGHT : Theme.BORDER);
+        Gfx.roundRect(ctx, x, y, w, h, 4, bg);
         Gfx.textCentered(ctx, label, x + w / 2, y + (h - 8) / 2, active ? Theme.WHITE : Theme.SILVER);
         hits.add(new Hit(x, y, w, h, action));
     }
@@ -440,20 +442,16 @@ public final class ClickGuiScreen extends Screen {
     private int tabY() { return height - 30; }
 
     private void renderTabs(DrawContext ctx, int mx, int my) {
-        int fx = tabX(Tab.PANELS) - 3, fy = tabY() - 3, fw = 3 * TAB_W + 6, fh = TAB_H + 6;
-        Gfx.rect(ctx, fx, fy, fw, fh, Theme.alpha(Theme.BG_SECOND, 0.95f));
-        Gfx.border(ctx, fx, fy, fw, fh, Theme.BORDER);
+        int fx = tabX(Tab.PANELS) - 4, fy = tabY() - 4, fw = 3 * TAB_W + 8, fh = TAB_H + 8;
+        Gfx.roundRect(ctx, fx - 1, fy - 1, fw + 2, fh + 2, fh / 2 + 1, Theme.alpha(Theme.BORDER, 0.9f));
+        Gfx.roundRect(ctx, fx, fy, fw, fh, fh / 2, Theme.alpha(Theme.BG_SECOND, 0.96f));
         for (Tab t : Tab.values()) {
             int x = tabX(t), y = tabY();
             boolean active = t == tab;
             boolean hov = Gfx.in(mx, my, x, y, TAB_W, TAB_H);
-            if (active) {
-                Gfx.rect(ctx, x, y, TAB_W, TAB_H, Theme.alpha(Theme.PRIMARY, 0.55f));
-                Gfx.border(ctx, x, y, TAB_W, TAB_H, Theme.ELECTRIC);
-            } else if (hov) {
-                Gfx.rect(ctx, x, y, TAB_W, TAB_H, Theme.alpha(Theme.WHITE, 0.06f));
-            }
-            Gfx.textCentered(ctx, t.label, x + TAB_W / 2, y + 5, active ? Theme.WHITE : Theme.MUTED);
+            if (active) Gfx.roundRect(ctx, x, y, TAB_W, TAB_H, TAB_H / 2, Theme.PRIMARY);
+            else if (hov) Gfx.roundRect(ctx, x, y, TAB_W, TAB_H, TAB_H / 2, Theme.alpha(Theme.WHITE, 0.07f));
+            Gfx.textCentered(ctx, t.label, x + TAB_W / 2, y + (TAB_H - 8) / 2, active ? Theme.WHITE : Theme.MUTED);
         }
     }
 
@@ -540,8 +538,8 @@ public final class ClickGuiScreen extends Screen {
                     b.toggle();
                 } else if (s instanceof NumberSetting n && btn == 0) {
                     sliderSetting = n;
-                    sliderX = p.st.x + 4;
-                    sliderW = PW - 8;
+                    sliderX = p.st.x + 9;
+                    sliderW = PW - 18;
                     updateSlider(mx);
                 } else if (s instanceof ModeSetting m) {
                     if (btn == 0) m.next();
