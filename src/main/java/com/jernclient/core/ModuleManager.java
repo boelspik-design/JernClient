@@ -26,13 +26,35 @@ public final class ModuleManager {
         register(new RegionMapModule());
         register(new StorageFinderModule());
         register(new BlockFinderModule());
+        // Combat
+        register(new KillAuraModule());
+        register(new AutoTotemModule());
+        // Render
+        register(new EspModule());
+        register(new ItemEspModule());
+        register(new TracersModule());
+        register(new TrajectoriesModule());
+        register(new FullbrightModule());
         // Visuals
         register(new CrosshairModule());
+        register(new CustomFovModule());
+        register(new BlockOverlayModule());
+        register(new TargetEspModule());
+        register(new ColorGradingModule());
+        register(new JumpCirclesModule());
         register(new LowHealthModule());
         // Misc
         register(new FreecamModule());
         // Movement
         register(new ToggleSprintModule());
+        register(new SneakModule());
+        register(new AutoWalkModule());
+        register(new AutoJumpModule());
+        register(new SpeedModule());
+        register(new FlyModule());
+        register(new SpiderModule());
+        register(new JesusModule());
+        register(new AirStuckModule());
         // Client
         register(new NotificationsModule());
     }

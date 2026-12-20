@@ -2,7 +2,9 @@ package com.jernclient.core;
 
 public enum Category {
     MOVEMENT("Movement", "move"),
-    VISUALS("Visuals", "eye"),
+    COMBAT("Combat", "sword"),
+    RENDER("Render", "eye"),
+    VISUALS("Visuals", "star"),
     HUD("HUD", "hud"),
     BASE_FINDING("Base Finding", "house"),
     MISC("Misc", "dots"),

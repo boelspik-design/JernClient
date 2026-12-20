@@ -113,11 +113,12 @@ public final class ClickGuiScreen extends Screen {
     private void initPanels() {
         panels.clear();
         int i = 0;
+        int cols = Math.max(1, (width - 14) / (PW + 12));
         for (Category c : ModuleManager.activeCategories()) {
             Panel p = new Panel(c);
             if (p.st.x < 0) {
-                p.st.x = 14 + (i % 6) * (PW + 12);
-                p.st.y = DEFAULT_Y[i % DEFAULT_Y.length];
+                p.st.x = 14 + (i % cols) * (PW + 12);
+                p.st.y = DEFAULT_Y[(i % cols) % DEFAULT_Y.length] + (i / cols) * 110;
             }
             p.open.snap(p.st.collapsed ? 0f : 1f);
             panels.add(p);

@@ -16,8 +16,12 @@ public final class EspStyle {
     public final NumberSetting maxTargets;
 
     public EspStyle(Module owner, int defaultColor) {
-        outline = owner.add(new BoolSetting("Outline", true));
-        tracer = owner.add(new BoolSetting("Tracer", true));
+        this(owner, defaultColor, true, true);
+    }
+
+    public EspStyle(Module owner, int defaultColor, boolean outlineOn, boolean tracerOn) {
+        outline = owner.add(new BoolSetting("Outline", outlineOn));
+        tracer = owner.add(new BoolSetting("Tracer", tracerOn));
         color = owner.add(new ColorSetting("Color", defaultColor));
         width = owner.add(new NumberSetting("Line width", 1, 1, 3, 1));
         origin = owner.add(new ModeSetting("Tracer from", "Crosshair", "Crosshair", "Bottom", "Top"));
