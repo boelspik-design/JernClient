@@ -11,6 +11,8 @@ public final class ModeSetting extends Setting<String> {
         this.modes = modes;
     }
 
+    public String[] modes() { return modes; }
+
     public int index() {
         for (int i = 0; i < modes.length; i++) if (modes[i].equals(get())) return i;
         return 0;

@@ -16,6 +16,8 @@ public abstract class Module {
     private final boolean defaultEnabled;
     private boolean enabled;
     private int key = -1;
+    private int defaultKey = -1;
+    private final Anim hover = new Anim(0f, 18f);
     private final List<Setting<?>> settings = new ArrayList<>();
     private final Anim highlight;
 
@@ -28,7 +30,7 @@ public abstract class Module {
         this.highlight = new Anim(defaultEnabled ? 1f : 0f);
     }
 
-    protected <S extends Setting<?>> S add(S s) {
+    public <S extends Setting<?>> S add(S s) {
         settings.add(s);
         return s;
     }
@@ -41,6 +43,8 @@ public abstract class Module {
     public void setKey(int key) { this.key = key; }
     public List<Setting<?>> settings() { return Collections.unmodifiableList(settings); }
     public Anim highlight() { return highlight; }
+    public Anim hover() { return hover; }
+    protected void setDefaultKey(int k) { this.defaultKey = k; this.key = k; }
 
     public void toggle() { setEnabled(!enabled, true); }
 
@@ -54,7 +58,7 @@ public abstract class Module {
 
     public void resetToDefaults() {
         setEnabled(defaultEnabled, false);
-        key = -1;
+        key = defaultKey;
         for (Setting<?> s : settings) s.reset();
     }
 

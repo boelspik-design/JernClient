@@ -30,6 +30,7 @@ public final class BlockFinder {
     private static String dimKey = "";
     private static Scan scan;
     private static List<Vein> veins = new ArrayList<>();
+    private static List<int[]> points = new ArrayList<>();
     private static boolean dirty;
     private static long ticks;
 
@@ -203,9 +204,12 @@ public final class BlockFinder {
             out.add(new Vein(count, first[0], first[1], first[2]));
         }
         veins = out;
+        points = pts;
     }
 
     public static List<Vein> veins() { return veins; }
+    /** Hit blocks, nearest first (x, y, z). */
+    public static List<int[]> points() { return points; }
     public static boolean scanning() { return scan != null; }
     public static String target() { return targetName; }
 }

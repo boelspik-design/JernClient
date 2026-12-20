@@ -63,17 +63,45 @@ public final class ConfigManager {
         JsonObject mods = root.getAsJsonObject("modules");
         for (Module m : ModuleManager.all()) {
             if (!mods.has(m.name()) || !mods.get(m.name()).isJsonObject()) continue;
-            JsonObject o = mods.getAsJsonObject(m.name());
             try {
-                if (o.has("enabled")) m.setEnabled(o.get("enabled").getAsBoolean(), false);
-                if (o.has("key")) m.setKey(o.get("key").getAsInt());
-                if (o.has("settings") && o.get("settings").isJsonObject()) {
-                    JsonObject so = o.getAsJsonObject("settings");
-                    for (Setting<?> s : m.settings()) if (so.has(s.name())) s.fromJson(so.get(s.name()));
-                }
+                applyModuleJson(m, mods.getAsJsonObject(m.name()));
             } catch (RuntimeException ex) {
                 JernClient.LOGGER.warn("Ignoring invalid config for module {}", m.name(), ex);
             }
+        }
+    }
+
+    public static void applyModuleJson(Module m, JsonObject o) {
+        if (o.has("enabled")) m.setEnabled(o.get("enabled").getAsBoolean(), false);
+        if (o.has("key")) m.setKey(o.get("key").getAsInt());
+        if (o.has("settings") && o.get("settings").isJsonObject()) {
+            JsonObject so = o.getAsJsonObject("settings");
+            for (Setting<?> s : m.settings()) if (so.has(s.name())) s.fromJson(so.get(s.name()));
+        }
+    }
+
+    public static JsonObject moduleToJson(Module m) {
+        JsonObject o = new JsonObject();
+        o.addProperty("enabled", m.enabled());
+        o.addProperty("key", m.key());
+        JsonObject so = new JsonObject();
+        for (Setting<?> s : m.settings()) so.add(s.name(), s.toJson());
+        o.add("settings", so);
+        return o;
+    }
+
+    /** Settings of one module as text, for the Copy Config button. */
+    public static String exportModule(Module m) {
+        return GSON.toJson(moduleToJson(m));
+    }
+
+    /** Applies text produced by exportModule. Returns false if it was not valid. */
+    public static boolean importModule(Module m, String text) {
+        try {
+            applyModuleJson(m, JsonParser.parseString(text).getAsJsonObject());
+            return true;
+        } catch (RuntimeException e) {
+            return false;
         }
     }
 
@@ -96,15 +124,7 @@ public final class ConfigManager {
     private static JsonObject profileJson() {
         JsonObject root = new JsonObject();
         JsonObject mods = new JsonObject();
-        for (Module m : ModuleManager.all()) {
-            JsonObject o = new JsonObject();
-            o.addProperty("enabled", m.enabled());
-            o.addProperty("key", m.key());
-            JsonObject so = new JsonObject();
-            for (Setting<?> s : m.settings()) so.add(s.name(), s.toJson());
-            o.add("settings", so);
-            mods.add(m.name(), o);
-        }
+        for (Module m : ModuleManager.all()) mods.add(m.name(), moduleToJson(m));
         root.add("modules", mods);
         return root;
     }

@@ -10,9 +10,11 @@ import com.jernclient.input.KeyNames;
 import com.jernclient.notify.NotificationManager;
 import com.jernclient.perf.PerfMonitor;
 import com.jernclient.setting.BoolSetting;
+import com.jernclient.setting.ColorSetting;
 import com.jernclient.setting.ModeSetting;
 import com.jernclient.setting.NumberSetting;
 import com.jernclient.setting.Setting;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.Click;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
@@ -22,23 +24,26 @@ import net.minecraft.text.Text;
 import org.lwjgl.glfw.GLFW;
 
 import java.util.*;
+import java.util.function.DoubleConsumer;
+import java.util.function.IntUnaryOperator;
 
 /**
  * Multi-panel ClickGUI.
  *
- * Left-click a module to toggle, right-click to open its settings.
- * Drag panel headers to move them, click the arrow to collapse.
+ * Left-click a module to toggle it, right-click to open its settings card.
+ * Drag panel headers to move them; click the arrow to collapse.
  *
- * NOTE for maintainers: the only Minecraft 1.21.9+ input signatures used here are
- * mouseClicked(Click, boolean), mouseReleased(Click), mouseDragged(Click, double, double),
- * keyPressed(KeyInput) and charTyped(CharInput).
+ * Minecraft 1.21.9+ input signatures used: mouseClicked(Click, boolean), mouseReleased(Click),
+ * mouseDragged(Click, double, double), keyPressed(KeyInput), charTyped(CharInput).
  */
 public final class ClickGuiScreen extends Screen {
-    private static final int PW = 124, HEADER_H = 22, ROW_H = 16, SET_H = 14, MAX_CONTENT = 230;
+    private static final int PW = 124, HEADER_H = 22, ROW_H = 17, MAX_CONTENT = 250;
     private static final int TAB_W = 70, TAB_H = 20;
     private static final int SEARCH_W = 170, SEARCH_H = 18;
+    private static final int POP_W = 244;
+    private static final int[] DEFAULT_Y = {54, 34, 74, 44, 64, 38};
+    private static final int[] PRESETS = {0xFFFFFF, 0x00BFFF, 0x087FFF, 0x38A7FF, 0xFF4D4D, 0xFFA64D, 0xFFE14D, 0x4DFF88, 0xFF6AC1, 0xB27CFF};
     private static final Object GUI_KEY_TARGET = new Object();
-    private static final int[] DEFAULT_Y = {54, 34, 74, 44};
 
     private enum Tab {
         PANELS("Panels"), BASES("Bases"), STATS("Stats"), CONFIG("Config");
@@ -46,20 +51,18 @@ public final class ClickGuiScreen extends Screen {
         Tab(String l) { label = l; }
     }
 
-    private enum RowType { MODULE, SETTING, BIND }
-
-    private record Row(RowType type, Module module, Setting<?> setting, int y, int h) {}
-
     private record Hit(int x, int y, int w, int h, Runnable action) {}
+    private record PHit(int x, int y, int w, int h, Runnable left, Runnable right, boolean content) {}
+    private record SliderHit(int x, int y, int w, int h, DoubleConsumer set) {}
 
     private static final class Panel {
         final Category cat;
         final LayoutStore.PanelState st;
         final Anim open = new Anim(1f, 12f);
-        final Set<Module> expanded = new HashSet<>();
-        List<Row> rows = new ArrayList<>();
+        final Anim scroll = new Anim(0f, 16f);
+        float scrollTarget;
+        List<Module> mods = new ArrayList<>();
         int contentH;
-        float scroll;
 
         Panel(Category cat) {
             this.cat = cat;
@@ -69,18 +72,33 @@ public final class ClickGuiScreen extends Screen {
 
     private final List<Panel> panels = new ArrayList<>();
     private final List<Hit> hits = new ArrayList<>();
-    private final Anim fade = new Anim(0f, 10f);
+    private final List<PHit> phits = new ArrayList<>();
+    private final List<SliderHit> psliders = new ArrayList<>();
+    private final Anim fade = new Anim(0f, 9f);
     private final BaseFinderView baseView = new BaseFinderView();
+    private float fv;
     private Tab tab = Tab.PANELS;
     private String query = "";
     private boolean searchFocused;
     private Panel dragPanel;
     private int dragDX, dragDY;
     private boolean dragMoved;
-    private NumberSetting sliderSetting;
-    private int sliderX, sliderW;
     private Object listening;
     private List<String> profileCache = new ArrayList<>();
+
+    // tooltip
+    private Module hoveredModule, tipModule;
+    private long hoverStart;
+    private final Anim tipAnim = new Anim(0f, 14f);
+
+    // settings popup
+    private Module popup, popupShown;
+    private final Anim popupAnim = new Anim(0f, 15f);
+    private float popupScroll;
+    private final Anim popupScrollAnim = new Anim(0f, 16f);
+    private SliderHit activeSlider;
+    private boolean settingsChanged;
+    private int pCardX, pCardY, pCardH, pViewTop, pViewBottom;
 
     public ClickGuiScreen() {
         super(Text.literal("JernClient"));
@@ -98,7 +116,7 @@ public final class ClickGuiScreen extends Screen {
         for (Category c : ModuleManager.activeCategories()) {
             Panel p = new Panel(c);
             if (p.st.x < 0) {
-                p.st.x = 14 + i * (PW + 14);
+                p.st.x = 14 + (i % 6) * (PW + 12);
                 p.st.y = DEFAULT_Y[i % DEFAULT_Y.length];
             }
             p.open.snap(p.st.collapsed ? 0f : 1f);
@@ -120,29 +138,37 @@ public final class ClickGuiScreen extends Screen {
     @Override
     public void render(DrawContext ctx, int mx, int my, float delta) {
         fade.set(1f);
-        float f = fade.get();
+        fv = fade.get();
         Gfx.gradient(ctx, 0, 0, width, height,
-                Theme.alpha(Theme.BG_MAIN, 0.55f * f), Theme.alpha(Theme.BG_SECOND, 0.82f * f));
+                Theme.alpha(Theme.BG_MAIN, 0.55f * fv), Theme.alpha(Theme.BG_SECOND, 0.84f * fv));
+
+        boolean blocked = popup != null;
+        int hmx = blocked ? -1000 : mx, hmy = blocked ? -1000 : my;
+        hoveredModule = null;
 
         renderTitle(ctx);
         switch (tab) {
             case PANELS -> {
                 renderSearch(ctx);
-                renderPanels(ctx, mx, my);
+                renderPanels(ctx, mx, my, hmx, hmy);
             }
-            case BASES -> baseView.render(ctx, mx, my, 14, 44, width - 28, tabY() - 44 - 14);
+            case BASES -> baseView.render(ctx, hmx, hmy, 14, 44, width - 28, tabY() - 44 - 14);
             case STATS -> renderStats(ctx);
-            case CONFIG -> renderConfig(ctx, mx, my);
+            case CONFIG -> renderConfig(ctx, hmx, hmy);
         }
-        renderTabs(ctx, mx, my);
+        renderTabs(ctx, hmx, hmy);
+        if (tab == Tab.PANELS) renderTooltip(ctx, mx, my);
+        renderPopup(ctx, mx, my);
     }
 
+    private int fa(int color) { return Theme.alpha(color, fv); }
+
     private void renderTitle(DrawContext ctx) {
-        Gfx.logo(ctx, 8, 3, 32);
-        Gfx.text(ctx, "JERN", 46, 8, Theme.WHITE);
-        Gfx.text(ctx, "CLIENT", 46 + Gfx.width("JERN"), 8, Theme.ELECTRIC);
-        Gfx.text(ctx, "PREMIUM EDITION", 46, 19, Theme.MUTED);
-        Gfx.textRight(ctx, "ESC close  |  drag headers", width - 10, 10, Theme.MUTED);
+        Gfx.logo(ctx, 10, 4, 32);
+        Gfx.text(ctx, "JERN", 48, 9, fa(Theme.WHITE));
+        Gfx.text(ctx, "CLIENT", 48 + Gfx.width("JERN"), 9, fa(Theme.ELECTRIC));
+        Gfx.text(ctx, "PREMIUM EDITION", 48, 20, fa(Theme.MUTED));
+        Gfx.textRight(ctx, "ESC close  |  right-click a module for settings", width - 12, 12, fa(Theme.MUTED));
     }
 
     private int searchX() { return width / 2 - SEARCH_W / 2; }
@@ -150,170 +176,391 @@ public final class ClickGuiScreen extends Screen {
     private void renderSearch(DrawContext ctx) {
         int x = searchX(), y = 10;
         Gfx.roundRect(ctx, x - 1, y - 1, SEARCH_W + 2, SEARCH_H + 2, 5,
-                searchFocused ? Theme.alpha(Theme.ELECTRIC, 0.85f) : Theme.alpha(Theme.BORDER, 0.9f));
-        Gfx.roundRect(ctx, x, y, SEARCH_W, SEARCH_H, 4, Theme.alpha(Theme.PANEL, 0.97f));
+                fa(searchFocused ? Theme.alpha(Theme.ELECTRIC, 0.85f) : Theme.alpha(Theme.BORDER, 0.9f)));
+        Gfx.roundRect(ctx, x, y, SEARCH_W, SEARCH_H, 4, fa(Theme.alpha(Theme.PANEL, 0.97f)));
         int ty = y + (SEARCH_H - 8) / 2;
         if (query.isEmpty() && !searchFocused) {
-            Gfx.text(ctx, "Search modules...", x + 8, ty, Theme.MUTED);
+            Gfx.text(ctx, "Search modules...", x + 8, ty, fa(Theme.MUTED));
         } else {
             String shown = query + (searchFocused && (System.currentTimeMillis() / 500) % 2 == 0 ? "_" : "");
-            Gfx.text(ctx, shown, x + 8, ty, Theme.WHITE);
+            Gfx.text(ctx, shown, x + 8, ty, fa(Theme.WHITE));
         }
     }
 
     // -- panels
+
+    private int panelY(Panel p) { return p.st.y + Math.round((1f - fv) * 10f); }
 
     private int shownHeight(Panel p) {
         return Math.round(Math.min(p.contentH, MAX_CONTENT) * p.open.get());
     }
 
     private void layoutPanel(Panel p, String q) {
-        List<Row> rows = new ArrayList<>();
-        int y = 3;
+        List<Module> mods = new ArrayList<>();
         for (Module m : ModuleManager.byCategory(p.cat)) {
             if (!q.isEmpty() && !m.name().toLowerCase(Locale.ROOT).contains(q)
                     && !m.description().toLowerCase(Locale.ROOT).contains(q)) continue;
-            rows.add(new Row(RowType.MODULE, m, null, y, ROW_H));
-            y += ROW_H;
-            if (p.expanded.contains(m)) {
-                for (Setting<?> s : m.settings()) {
-                    rows.add(new Row(RowType.SETTING, m, s, y, SET_H));
-                    y += SET_H;
-                }
-                rows.add(new Row(RowType.BIND, m, null, y, SET_H));
-                y += SET_H;
-            }
+            mods.add(m);
         }
-        p.rows = rows;
-        p.contentH = y + 4;
+        p.mods = mods;
+        p.contentH = 3 + mods.size() * ROW_H + 4;
     }
 
     private boolean panelVisible(Panel p) {
-        return query.trim().isEmpty() || !p.rows.isEmpty();
+        return query.trim().isEmpty() || !p.mods.isEmpty();
     }
 
-    private void renderPanels(DrawContext ctx, int mx, int my) {
+    private void renderPanels(DrawContext ctx, int mx, int my, int hmx, int hmy) {
         String q = query.trim().toLowerCase(Locale.ROOT);
-
-        if (dragPanel != null) {
+        if (dragPanel != null && popup == null) {
             dragMoved = true;
             dragPanel.st.x = Math.max(0, Math.min(width - PW, mx - dragDX));
             dragPanel.st.y = Math.max(0, Math.min(height - HEADER_H - 30, my - dragDY));
         }
-        if (sliderSetting != null) updateSlider(mx);
-
         for (Panel p : panels) {
             layoutPanel(p, q);
             if (!panelVisible(p)) continue;
-            renderPanel(ctx, p, mx, my);
+            renderPanel(ctx, p, hmx, hmy);
         }
     }
 
     private void renderPanel(DrawContext ctx, Panel p, int mx, int my) {
-        int x = p.st.x, y = p.st.y;
+        int x = p.st.x, y = panelY(p);
         p.open.set(p.st.collapsed ? 0f : 1f);
         int vis = Math.min(p.contentH, MAX_CONTENT);
         int shown = shownHeight(p);
         int total = HEADER_H + shown;
-        p.scroll = Math.max(0, Math.min(p.scroll, Math.max(0, p.contentH - vis)));
+        float maxScroll = Math.max(0, p.contentH - vis);
+        p.scrollTarget = Math.max(0, Math.min(p.scrollTarget, maxScroll));
+        p.scroll.set(p.scrollTarget);
+        float scroll = p.scroll.get();
 
-        // soft shadow, thin accent outline, rounded body
-        Gfx.roundRect(ctx, x + 1, y + 3, PW, total, 7, 0x59000000);
-        Gfx.roundRect(ctx, x - 1, y - 1, PW + 2, total + 2, 8, Theme.alpha(Theme.ELECTRIC, 0.20f));
-        Gfx.roundRect(ctx, x, y, PW, total, 7, Theme.alpha(Theme.PANEL, 0.96f));
+        Gfx.roundRect(ctx, x + 1, y + 3, PW, total, 7, fa(0x59000000));
+        Gfx.roundRect(ctx, x - 1, y - 1, PW + 2, total + 2, 8, fa(Theme.alpha(Theme.BORDER, 0.75f)));
+        Gfx.roundRect(ctx, x, y, PW, total, 7, fa(Theme.alpha(Theme.PANEL, 0.97f)));
 
-        // header: icon badge, title, chevron
-        Gfx.roundRect(ctx, x + 6, y + 5, 12, 12, 3, Theme.alpha(Theme.PRIMARY, 0.30f));
-        Gfx.textCentered(ctx, p.cat.badge, x + 12, y + 7, Theme.ELECTRIC);
-        Gfx.text(ctx, p.cat.title, x + 23, y + 7, Theme.WHITE);
-        Gfx.chevron(ctx, x + PW - 12, y + 11, !p.st.collapsed, Theme.SILVER);
-        if (shown > 0) Gfx.rect(ctx, x + 6, y + HEADER_H - 1, PW - 12, 1, Theme.alpha(Theme.BORDER, 0.8f));
+        // header
+        Icons.draw(ctx, p.cat.icon, x + 8, y + 7, fa(Theme.ELECTRIC));
+        Gfx.text(ctx, p.cat.title, x + 23, y + 7, fa(Theme.WHITE));
+        float open = p.open.get();
+        if (open > 0.5f) Gfx.chevron(ctx, x + PW - 12, y + 11, true, fa(Theme.SILVER));
+        else Gfx.chevronSide(ctx, x + PW - 12, y + 11, true, fa(Theme.SILVER));
+        if (shown > 0) Gfx.rect(ctx, x + 7, y + HEADER_H - 1, PW - 14, 1, fa(Theme.alpha(Theme.BORDER, 0.8f)));
 
         if (shown <= 0) return;
         int top = y + HEADER_H;
         ctx.enableScissor(x + 1, top, x + PW - 1, top + shown);
-        boolean contentHover = Gfx.in(mx, my, x, top, PW, shown);
-        for (Row r : p.rows) {
-            int ry = top + r.y() - (int) p.scroll;
-            if (ry + r.h() < top || ry > top + shown) continue;
-            boolean hov = contentHover && my >= ry && my < ry + r.h() && !isCoveredByLaterPanel(p, mx, my);
-            switch (r.type()) {
-                case MODULE -> renderModuleRow(ctx, p, r, x, ry, hov);
-                case SETTING -> renderSettingRow(ctx, r, x, ry, hov);
-                case BIND -> renderBindRow(ctx, r, x, ry, hov);
-            }
+        boolean inside = Gfx.in(mx, my, x, top, PW, shown) && !coveredByLaterPanel(p, mx, my);
+        for (int i = 0; i < p.mods.size(); i++) {
+            Module m = p.mods.get(i);
+            int ry = top + 3 + i * ROW_H - Math.round(scroll);
+            if (ry + ROW_H < top || ry > top + shown) continue;
+            boolean hov = inside && my >= ry && my < ry + ROW_H;
+            if (hov && hoveredModule != m) { hoveredModule = m; hoverStart = System.currentTimeMillis(); }
+            else if (hov) hoveredModule = m;
+            renderModuleRow(ctx, m, x, ry, hov);
         }
         ctx.disableScissor();
 
         if (p.contentH > vis) {
             float ratio = vis / (float) p.contentH;
             int barH = Math.max(10, Math.round(shown * ratio));
-            int barY = top + Math.round((shown - barH) * (p.scroll / (p.contentH - vis)));
-            Gfx.roundRect(ctx, x + PW - 4, barY, 2, barH, 1, Theme.alpha(Theme.ELECTRIC, 0.6f));
+            int barY = top + Math.round((shown - barH) * (scroll / (p.contentH - vis)));
+            Gfx.roundRect(ctx, x + PW - 4, barY, 2, barH, 1, fa(Theme.alpha(Theme.ELECTRIC, 0.55f)));
         }
     }
 
-    private boolean isCoveredByLaterPanel(Panel p, int mx, int my) {
+    private boolean coveredByLaterPanel(Panel p, int mx, int my) {
         boolean after = false;
         for (Panel o : panels) {
             if (o == p) { after = true; continue; }
             if (!after || !panelVisible(o)) continue;
-            int h = HEADER_H + shownHeight(o);
-            if (Gfx.in(mx, my, o.st.x, o.st.y, PW, h)) return true;
+            if (Gfx.in(mx, my, o.st.x, panelY(o), PW, HEADER_H + shownHeight(o))) return true;
         }
         return false;
     }
 
-    private void renderModuleRow(DrawContext ctx, Panel p, Row r, int px, int ry, boolean hov) {
-        Module m = r.module();
+    private void renderModuleRow(DrawContext ctx, Module m, int px, int ry, boolean hov) {
         m.highlight().set(m.enabled() ? 1f : 0f);
-        float on = m.highlight().get();
-        int x = px + 4, w = PW - 8, h = ROW_H - 2;
+        m.hover().set(hov ? 1f : 0f);
+        float on = m.highlight().get(), hv = m.hover().get();
+        int x = px + 5, w = PW - 10, h = ROW_H - 2;
 
-        if (hov) Gfx.roundRect(ctx, x, ry + 1, w, h, 4, Theme.alpha(Theme.WHITE, 0.07f));
-        if (on > 0.01f) Gfx.roundRect(ctx, x, ry + 1, w, h, 4, Theme.alpha(Theme.PRIMARY, 0.92f * on));
-        Gfx.text(ctx, m.name(), x + 6, ry + 4, Theme.lerp(Theme.SILVER, Theme.WHITE, on));
+        if (hv > 0.01f) Gfx.roundRect(ctx, x, ry + 1, w, h, 4, fa(Theme.alpha(Theme.WHITE, 0.07f * hv)));
+        if (on > 0.01f) Gfx.roundRect(ctx, x, ry + 1, w, h, 4, fa(Theme.alpha(Theme.PRIMARY, 0.92f * on)));
+        float bright = Math.max(on, hv * 0.65f);
+        Gfx.text(ctx, m.name(), x + 7, ry + 5, fa(Theme.lerp(Theme.SILVER, Theme.WHITE, bright)));
 
-        boolean expanded = p.expanded.contains(m);
         if (m.key() >= 0) {
-            Gfx.textRight(ctx, KeyNames.name(m.key()), x + w - 5, ry + 4, Theme.lerp(Theme.MUTED, Theme.WHITE, on));
-        } else if (hov || expanded) {
-            int dot = expanded ? Theme.ELECTRIC : Theme.lerp(Theme.MUTED, Theme.WHITE, on);
-            for (int i = 0; i < 3; i++) Gfx.rect(ctx, x + w - 15 + i * 3, ry + 7, 1, 2, dot);
+            Gfx.textRight(ctx, KeyNames.name(m.key()), x + w - 6, ry + 5, fa(Theme.lerp(Theme.MUTED, Theme.WHITE, on)));
+        } else if (hv > 0.2f) {
+            for (int i = 0; i < 3; i++)
+                Gfx.rect(ctx, x + w - 15 + i * 3, ry + 8, 1, 2, fa(Theme.alpha(Theme.lerp(Theme.MUTED, Theme.WHITE, on), hv)));
         }
     }
 
-    private void renderSettingRow(DrawContext ctx, Row r, int px, int ry, boolean hov) {
-        Setting<?> s = r.setting();
-        int x = px + 4, w = PW - 8;
-        Gfx.roundRect(ctx, x, ry, w, SET_H, 3, Theme.alpha(Theme.BG_SECOND, hov ? 0.95f : 0.75f));
+    // -- tooltip
 
-        if (s instanceof BoolSetting b) {
-            b.anim.set(b.get() ? 1f : 0f);
-            float t = b.anim.get();
-            Gfx.text(ctx, b.name(), x + 5, ry + 3, Theme.SILVER);
-            int tx = x + w - 22, ty = ry + 3;
-            Gfx.roundRect(ctx, tx, ty, 17, 8, 4, Theme.lerp(Theme.BORDER, Theme.PRIMARY, t));
-            Gfx.roundRect(ctx, tx + 1 + Math.round(9 * t), ty + 1, 6, 6, 3, Theme.WHITE);
-        } else if (s instanceof NumberSetting n) {
-            int barW = w - 10;
-            Gfx.roundRect(ctx, x + 5, ry + SET_H - 4, barW, 2, 1, Theme.BORDER);
-            Gfx.roundRect(ctx, x + 5, ry + SET_H - 4, Math.max(2, (int) Math.round(barW * n.ratio())), 2, 1, Theme.ELECTRIC);
-            Gfx.text(ctx, n.name(), x + 5, ry + 1, Theme.SILVER);
-            Gfx.textRight(ctx, n.display(), x + w - 5, ry + 1, Theme.ELECTRIC);
-        } else if (s instanceof ModeSetting md) {
-            Gfx.text(ctx, md.name(), x + 5, ry + 3, Theme.SILVER);
-            Gfx.textRight(ctx, md.get(), x + w - 5, ry + 3, Theme.ELECTRIC);
+    private List<String> wrap(String s, int maxW) {
+        List<String> out = new ArrayList<>();
+        StringBuilder line = new StringBuilder();
+        for (String word : s.split(" ")) {
+            String test = line.length() == 0 ? word : line + " " + word;
+            if (Gfx.width(test) > maxW && line.length() > 0) {
+                out.add(line.toString());
+                line = new StringBuilder(word);
+            } else {
+                line = new StringBuilder(test);
+            }
+        }
+        if (line.length() > 0) out.add(line.toString());
+        return out;
+    }
+
+    private void renderTooltip(DrawContext ctx, int mx, int my) {
+        if (popup != null || hoveredModule == null || dragPanel != null) {
+            tipAnim.set(0f);
+        } else {
+            tipModule = hoveredModule;
+            tipAnim.set(System.currentTimeMillis() - hoverStart > 350 ? 1f : 0f);
+        }
+        float a = tipAnim.get();
+        if (a < 0.02f || tipModule == null) return;
+        List<String> lines = wrap(tipModule.description(), 190);
+        lines.add("Right-click for settings");
+        int w = 0;
+        for (String l : lines) w = Math.max(w, Gfx.width(l));
+        w += 16;
+        int h = lines.size() * 10 + 10;
+        int x = Math.min(width - w - 4, mx + 12), y = Math.min(height - h - 4, my + 14);
+        Gfx.roundRect(ctx, x + 1, y + 2, w, h, 6, Theme.alpha(0x66000000, a));
+        Gfx.roundRect(ctx, x - 1, y - 1, w + 2, h + 2, 7, Theme.alpha(Theme.BORDER, a));
+        Gfx.roundRect(ctx, x, y, w, h, 6, Theme.alpha(Theme.BG_SECOND, a));
+        for (int i = 0; i < lines.size(); i++) {
+            boolean hint = i == lines.size() - 1;
+            Gfx.text(ctx, lines.get(i), x + 8, y + 6 + i * 10,
+                    Theme.alpha(hint ? Theme.MUTED : Theme.WHITE, a));
         }
     }
 
-    private void renderBindRow(DrawContext ctx, Row r, int px, int ry, boolean hov) {
-        int x = px + 4, w = PW - 8;
-        Gfx.roundRect(ctx, x, ry, w, SET_H, 3, Theme.alpha(Theme.BG_SECOND, hov ? 0.95f : 0.75f));
-        Gfx.text(ctx, "Bind", x + 5, ry + 3, Theme.SILVER);
-        boolean wait = listening == r.module();
-        Gfx.textRight(ctx, wait ? "press a key..." : "[" + KeyNames.name(r.module().key()) + "]",
-                x + w - 5, ry + 3, wait ? Theme.BRIGHT : Theme.ELECTRIC);
+    // -- settings popup
+
+    private int popupRowHeight(Setting<?> s) {
+        if (s instanceof NumberSetting) return 36;
+        if (s instanceof ColorSetting) return 26 + 3 * 17 + 22;
+        return 26;
+    }
+
+    private int popupContentHeight(Module m) {
+        int h = 10 + 20;
+        if (m.settings().isEmpty()) h += 22;
+        for (Setting<?> s : m.settings()) h += popupRowHeight(s);
+        h += 12 + 16 + 30;   // keybind
+        h += 12 + 16 + 30;   // config
+        return h + 6;
+    }
+
+    private void drawSwitch(DrawContext ctx, int x, int y, int w, int h, float on, IntUnaryOperator a) {
+        Gfx.roundRect(ctx, x, y, w, h, h / 2, a.applyAsInt(Theme.lerp(Theme.BORDER, Theme.PRIMARY, on)));
+        int k = h - 4;
+        Gfx.roundRect(ctx, x + 2 + Math.round((w - h) * on), y + 2, k, k, k / 2, a.applyAsInt(Theme.WHITE));
+    }
+
+    private void pill(DrawContext ctx, int mx, int my, int x, int y, int w, int h, String label, boolean primary,
+                      IntUnaryOperator a, Runnable left, Runnable right) {
+        boolean hov = Gfx.in(mx, my, x, y, w, h);
+        int bg = primary ? (hov ? Theme.BRIGHT : Theme.PRIMARY) : (hov ? Theme.ELEVATED : Theme.BG_SECOND);
+        Gfx.roundRect(ctx, x, y, w, h, 5, a.applyAsInt(bg));
+        Gfx.textCentered(ctx, label, x + w / 2, y + (h - 8) / 2, a.applyAsInt(primary ? Theme.WHITE : Theme.SILVER));
+        phits.add(new PHit(x, y, w, h, left, right, true));
+    }
+
+    private void applySlider(SliderHit s, int mx) {
+        double ratio = Math.max(0, Math.min(1, (mx - s.x()) / (double) s.w()));
+        s.set().accept(ratio);
+        settingsChanged = true;
+    }
+
+    private void renderPopup(DrawContext ctx, int mx, int my) {
+        popupAnim.set(popup != null ? 1f : 0f);
+        float t = popupAnim.get();
+        if (popup != null) popupShown = popup;
+        if (popupShown == null) return;
+        if (t < 0.02f && popup == null) { popupShown = null; return; }
+        Module m = popupShown;
+        IntUnaryOperator A = c -> Theme.alpha(c, t);
+
+        phits.clear();
+        psliders.clear();
+        if (activeSlider != null) applySlider(activeSlider, mx);
+
+        Gfx.rect(ctx, 0, 0, width, height, Theme.alpha(Theme.BG_MAIN, 0.62f * t));
+
+        int headerH = 50;
+        List<String> desc = wrap(m.description(), POP_W - 28);
+        int descH = desc.size() * 10 + 12;
+        int content = popupContentHeight(m);
+        int cardH = Math.min(height - 50, headerH + descH + content);
+        int x = (width - POP_W) / 2, y = (height - cardH) / 2 + Math.round((1f - t) * 18f);
+        pCardX = x; pCardY = y; pCardH = cardH;
+
+        Gfx.roundRect(ctx, x + 2, y + 4, POP_W, cardH, 10, A.applyAsInt(0x66000000));
+        Gfx.roundRect(ctx, x - 1, y - 1, POP_W + 2, cardH + 2, 11, A.applyAsInt(Theme.alpha(Theme.ELECTRIC, 0.22f)));
+        Gfx.roundRect(ctx, x, y, POP_W, cardH, 10, A.applyAsInt(Theme.PANEL));
+
+        // banner
+        Gfx.roundRect(ctx, x, y, POP_W, headerH, 10, A.applyAsInt(Theme.ELEVATED));
+        Gfx.rect(ctx, x, y + headerH / 2, POP_W, headerH / 2, A.applyAsInt(Theme.ELEVATED));
+        Gfx.rect(ctx, x, y + headerH, POP_W, 1, A.applyAsInt(Theme.alpha(Theme.BORDER, 0.9f)));
+        Icons.draw(ctx, m.category().icon, x + POP_W - 70, y + 6, A.applyAsInt(Theme.alpha(Theme.ELECTRIC, 0.35f)));
+
+        int bx = x + 10, by = y + (headerH - 20) / 2;
+        boolean backHov = Gfx.in(mx, my, bx, by, 20, 20);
+        Gfx.roundRect(ctx, bx, by, 20, 20, 10, A.applyAsInt(backHov ? Theme.BORDER : Theme.BG_SECOND));
+        Gfx.chevronSide(ctx, bx + 9, by + 10, false, A.applyAsInt(Theme.SILVER));
+        phits.add(new PHit(bx, by, 20, 20, () -> popup = null, null, false));
+
+        Gfx.text(ctx, m.name(), x + 38, y + (headerH - 8) / 2, A.applyAsInt(Theme.WHITE));
+        m.highlight().set(m.enabled() ? 1f : 0f);
+        int sx = x + POP_W - 46, sy = y + (headerH - 16) / 2;
+        drawSwitch(ctx, sx, sy, 34, 16, m.highlight().get(), A);
+        phits.add(new PHit(sx, sy, 34, 16, m::toggle, m::toggle, false));
+
+        for (int i = 0; i < desc.size(); i++)
+            Gfx.text(ctx, desc.get(i), x + 14, y + headerH + 7 + i * 10, A.applyAsInt(Theme.SILVER));
+
+        // scrolling content
+        int top = y + headerH + descH, bottom = y + cardH - 4;
+        pViewTop = top;
+        pViewBottom = bottom;
+        int viewH = bottom - top;
+        float maxScroll = Math.max(0, content - viewH);
+        popupScroll = Math.max(0, Math.min(popupScroll, maxScroll));
+        popupScrollAnim.set(popupScroll);
+        int sc = Math.round(popupScrollAnim.get());
+
+        Gfx.rect(ctx, x + 14, top - 2, POP_W - 28, 1, A.applyAsInt(Theme.alpha(Theme.BORDER, 0.6f)));
+        ctx.enableScissor(x + 1, top, x + POP_W - 1, bottom);
+        int cy = top - sc + 8;
+
+        Gfx.text(ctx, "Settings", x + 14, cy + 6, A.applyAsInt(Theme.MUTED));
+        pill(ctx, mx, my, x + POP_W - 14 - 54, cy + 2, 54, 15, "Reset all", false, A, () -> {
+            for (Setting<?> s : m.settings()) s.reset();
+            settingsChanged = true;
+        }, null);
+        cy += 20;
+
+        if (m.settings().isEmpty()) {
+            Gfx.text(ctx, "This module has no settings.", x + 14, cy + 6, A.applyAsInt(Theme.MUTED));
+            cy += 22;
+        }
+        for (Setting<?> s : m.settings()) {
+            int rh = popupRowHeight(s);
+            if (!s.isDefault()) Gfx.roundRect(ctx, x + 6, cy + rh / 2 - 2, 3, 3, 1, A.applyAsInt(Theme.PRIMARY));
+            int labelCol = A.applyAsInt(Theme.WHITE);
+
+            if (s instanceof BoolSetting b) {
+                Gfx.text(ctx, b.name(), x + 14, cy + (rh - 8) / 2, labelCol);
+                b.anim.set(b.get() ? 1f : 0f);
+                drawSwitch(ctx, x + POP_W - 14 - 30, cy + (rh - 14) / 2, 30, 14, b.anim.get(), A);
+                Runnable flip = () -> { b.toggle(); settingsChanged = true; };
+                phits.add(new PHit(x + 8, cy, POP_W - 16, rh, flip, flip, true));
+            } else if (s instanceof ModeSetting md) {
+                Gfx.text(ctx, md.name(), x + 14, cy + (rh - 8) / 2, labelCol);
+                String v = md.get();
+                int pw = Math.max(64, Gfx.width(v) + 28);
+                int px = x + POP_W - 14 - pw, py = cy + (rh - 18) / 2;
+                boolean hov = Gfx.in(mx, my, px, py, pw, 18);
+                Gfx.roundRect(ctx, px, py, pw, 18, 5, A.applyAsInt(hov ? Theme.ELEVATED : Theme.BG_SECOND));
+                Gfx.text(ctx, v, px + 8, py + 5, A.applyAsInt(Theme.WHITE));
+                Gfx.chevron(ctx, px + pw - 9, py + 8, true, A.applyAsInt(Theme.SILVER));
+                phits.add(new PHit(px, py, pw, 18, () -> { md.next(); settingsChanged = true; },
+                        () -> { md.prev(); settingsChanged = true; }, true));
+            } else if (s instanceof NumberSetting n) {
+                Gfx.text(ctx, n.name(), x + 14, cy + 6, labelCol);
+                String d = n.display();
+                int bw = Gfx.width(d) + 12;
+                Gfx.roundRect(ctx, x + POP_W - 14 - bw, cy + 3, bw, 15, 6, A.applyAsInt(Theme.BG_SECOND));
+                Gfx.textRight(ctx, d, x + POP_W - 14 - 6, cy + 7, A.applyAsInt(Theme.WHITE));
+                int tx = x + 14, tw = POP_W - 28, ty = cy + 26;
+                Gfx.roundRect(ctx, tx, ty, tw, 4, 2, A.applyAsInt(Theme.BORDER));
+                int fill = Math.max(4, (int) Math.round(tw * n.ratio()));
+                Gfx.roundRect(ctx, tx, ty, fill, 4, 2, A.applyAsInt(Theme.PRIMARY));
+                Gfx.roundRect(ctx, tx + fill - 4, ty - 2, 8, 8, 4, A.applyAsInt(Theme.WHITE));
+                psliders.add(new SliderHit(tx, cy + 20, tw, 16, r -> n.set(n.min() + r * (n.max() - n.min()))));
+            } else if (s instanceof ColorSetting cs) {
+                Gfx.text(ctx, cs.name(), x + 14, cy + 9, labelCol);
+                String hex = cs.hex();
+                int bw = Gfx.width(hex) + 12;
+                Gfx.roundRect(ctx, x + POP_W - 14 - bw, cy + 5, bw, 15, 6, A.applyAsInt(Theme.BG_SECOND));
+                Gfx.textRight(ctx, hex, x + POP_W - 14 - 6, cy + 9, A.applyAsInt(Theme.WHITE));
+                Gfx.roundRect(ctx, x + POP_W - 14 - bw - 20, cy + 5, 15, 15, 4, A.applyAsInt(Theme.BORDER));
+                Gfx.roundRect(ctx, x + POP_W - 14 - bw - 19, cy + 6, 13, 13, 3, A.applyAsInt(0xFF000000 | cs.rgb()));
+                String[] ch = {"R", "G", "B"};
+                int[] chCol = {0xFF5C5C, 0x5CFF8A, 0x5C9BFF};
+                for (int i = 0; i < 3; i++) {
+                    final int idx = i;
+                    int ry = cy + 26 + i * 17;
+                    Gfx.text(ctx, ch[i], x + 14, ry + 3, A.applyAsInt(Theme.MUTED));
+                    int tx = x + 28, tw = POP_W - 28 - 14 - 26;
+                    Gfx.roundRect(ctx, tx, ry + 5, tw, 4, 2, A.applyAsInt(Theme.BORDER));
+                    int fill = Math.max(4, (int) Math.round(tw * cs.channel(i) / 255.0));
+                    Gfx.roundRect(ctx, tx, ry + 5, fill, 4, 2, A.applyAsInt(0xFF000000 | chCol[i]));
+                    Gfx.roundRect(ctx, tx + fill - 4, ry + 3, 8, 8, 4, A.applyAsInt(Theme.WHITE));
+                    Gfx.textRight(ctx, String.valueOf(cs.channel(i)), x + POP_W - 14, ry + 3, A.applyAsInt(Theme.SILVER));
+                    psliders.add(new SliderHit(tx, ry, tw, 14, r -> cs.setChannel(idx, (int) Math.round(r * 255))));
+                }
+                int py = cy + 26 + 3 * 17 + 3;
+                for (int i = 0; i < PRESETS.length; i++) {
+                    final int rgb = PRESETS[i];
+                    int px = x + 14 + i * 20;
+                    boolean sel = cs.rgb() == rgb;
+                    Gfx.roundRect(ctx, px - 1, py - 1, 17, 14, 4, A.applyAsInt(sel ? Theme.WHITE : Theme.BORDER));
+                    Gfx.roundRect(ctx, px, py, 15, 12, 3, A.applyAsInt(0xFF000000 | rgb));
+                    phits.add(new PHit(px, py, 15, 12, () -> { cs.set(rgb); settingsChanged = true; }, null, true));
+                }
+            }
+            Gfx.rect(ctx, x + 14, cy + rh - 1, POP_W - 28, 1, A.applyAsInt(Theme.alpha(Theme.BORDER, 0.45f)));
+            cy += rh;
+        }
+
+        // keybind
+        cy += 12;
+        Gfx.text(ctx, "Keybind", x + 14, cy + 2, A.applyAsInt(Theme.MUTED));
+        cy += 16;
+        Gfx.text(ctx, "Key", x + 14, cy + 11, A.applyAsInt(Theme.WHITE));
+        boolean wait = listening == m;
+        String keyLabel = wait ? "press a key..." : (m.key() >= 0 ? KeyNames.name(m.key()) : "None");
+        int kx = x + POP_W - 14 - 134;
+        pill(ctx, mx, my, kx, cy + 6, 84, 18, keyLabel, wait, A, () -> listening = m, null);
+        pill(ctx, mx, my, kx + 88, cy + 6, 46, 18, "Clear", false, A, () -> {
+            m.setKey(-1);
+            listening = null;
+            settingsChanged = true;
+        }, null);
+        cy += 30;
+
+        // config
+        cy += 12;
+        Gfx.text(ctx, "Config", x + 14, cy + 2, A.applyAsInt(Theme.MUTED));
+        cy += 16;
+        int bw2 = (POP_W - 28 - 6) / 2;
+        pill(ctx, mx, my, x + 14, cy + 4, bw2, 22, "Copy Config", true, A, () -> {
+            MinecraftClient.getInstance().keyboard.setClipboard(ConfigManager.exportModule(m));
+            NotificationManager.push(m.name(), "Config copied");
+        }, null);
+        pill(ctx, mx, my, x + 14 + bw2 + 6, cy + 4, bw2, 22, "Paste Config", false, A, () -> {
+            boolean ok = ConfigManager.importModule(m, MinecraftClient.getInstance().keyboard.getClipboard());
+            NotificationManager.push(m.name(), ok ? "Config pasted" : "Clipboard is not a config");
+            settingsChanged = true;
+        }, null);
+        ctx.disableScissor();
+
+        if (maxScroll > 0) {
+            int barH = Math.max(14, Math.round(viewH * (viewH / (float) content)));
+            int barY = top + Math.round((viewH - barH) * (sc / maxScroll));
+            Gfx.roundRect(ctx, x + POP_W - 5, barY, 2, barH, 1, A.applyAsInt(Theme.alpha(Theme.ELECTRIC, 0.5f)));
+        }
     }
 
     // -- stats
@@ -459,9 +706,45 @@ public final class ClickGuiScreen extends Screen {
 
     // ---------------------------------------------------------------- input
 
+    private boolean popupClick(int mx, int my, int btn) {
+        if (!Gfx.in(mx, my, pCardX, pCardY, POP_W, pCardH)) {
+            popup = null;
+            listening = null;
+            return true;
+        }
+        listening = null;
+        for (SliderHit s : psliders) {
+            if (my >= pViewTop && my < pViewBottom && Gfx.in(mx, my, s.x(), s.y(), s.w(), s.h())) {
+                activeSlider = s;
+                applySlider(s, mx);
+                return true;
+            }
+        }
+        for (PHit h : phits) {
+            if (h.content() && (my < pViewTop || my >= pViewBottom)) continue;
+            if (Gfx.in(mx, my, h.x(), h.y(), h.w(), h.h())) {
+                Runnable r = btn == 0 ? h.left() : (btn == 1 ? h.right() : null);
+                if (r != null) r.run();
+                return true;
+            }
+        }
+        return true;
+    }
+
+    private void openPopup(Module m) {
+        popup = m;
+        popupShown = m;
+        popupScroll = 0;
+        popupScrollAnim.snap(0f);
+        listening = null;
+        activeSlider = null;
+    }
+
     @Override
     public boolean mouseClicked(Click click, boolean doubled) {
         int mx = (int) click.x(), my = (int) click.y(), btn = click.button();
+
+        if (popup != null) return popupClick(mx, my, btn);
 
         for (Tab t : Tab.values()) {
             if (Gfx.in(mx, my, tabX(t), tabY(), TAB_W, TAB_H)) {
@@ -476,7 +759,6 @@ public final class ClickGuiScreen extends Screen {
             baseView.click(mx, my, btn);
             return true;
         }
-
         if (tab == Tab.CONFIG) {
             listening = null;
             for (Hit h : new ArrayList<>(hits)) {
@@ -489,39 +771,37 @@ public final class ClickGuiScreen extends Screen {
         }
         if (tab != Tab.PANELS) return true;
 
-        // clicking anywhere cancels a pending key bind (a bind row click re-arms it below)
-        listening = null;
-
         searchFocused = Gfx.in(mx, my, searchX(), 10, SEARCH_W, SEARCH_H);
         if (searchFocused) return true;
 
         for (int i = panels.size() - 1; i >= 0; i--) {
             Panel p = panels.get(i);
             if (!panelVisible(p)) continue;
-            int x = p.st.x, y = p.st.y;
+            int x = p.st.x, y = panelY(p);
             int shown = shownHeight(p);
 
             if (Gfx.in(mx, my, x, y, PW, HEADER_H)) {
                 panels.remove(p);
                 panels.add(p); // bring to front
-                if (btn == 1 || (btn == 0 && mx >= x + PW - 18)) {
+                if (btn == 1 || (btn == 0 && mx >= x + PW - 20)) {
                     p.st.collapsed = !p.st.collapsed;
                     ConfigManager.saveAll();
                 } else if (btn == 0) {
                     dragPanel = p;
                     dragDX = mx - x;
-                    dragDY = my - y;
+                    dragDY = my - p.st.y;
                     dragMoved = false;
                 }
                 return true;
             }
-            if (shown > 0 && Gfx.in(mx, my, x, y + HEADER_H, PW, shown)) {
-                int rel = my - (y + HEADER_H) + (int) p.scroll;
-                for (Row r : p.rows) {
-                    if (rel >= r.y() && rel < r.y() + r.h()) {
-                        handleRow(p, r, btn, mx);
-                        break;
-                    }
+            int top = y + HEADER_H;
+            if (shown > 0 && Gfx.in(mx, my, x, top, PW, shown)) {
+                int rel = my - top + Math.round(p.scroll.get());
+                int idx = (rel - 3) / ROW_H;
+                if (rel >= 3 && idx >= 0 && idx < p.mods.size()) {
+                    Module m = p.mods.get(idx);
+                    if (btn == 0) m.toggle();
+                    else if (btn == 1) openPopup(m);
                 }
                 return true;
             }
@@ -529,49 +809,14 @@ public final class ClickGuiScreen extends Screen {
         return super.mouseClicked(click, doubled);
     }
 
-    private void handleRow(Panel p, Row r, int btn, int mx) {
-        switch (r.type()) {
-            case MODULE -> {
-                if (btn == 0) {
-                    r.module().toggle();
-                } else if (btn == 1) {
-                    // every module has at least its key bind row, so right-click always expands
-                    if (!p.expanded.remove(r.module())) p.expanded.add(r.module());
-                }
-            }
-            case SETTING -> {
-                Setting<?> s = r.setting();
-                if (s instanceof BoolSetting b && btn == 0) {
-                    b.toggle();
-                } else if (s instanceof NumberSetting n && btn == 0) {
-                    sliderSetting = n;
-                    sliderX = p.st.x + 9;
-                    sliderW = PW - 18;
-                    updateSlider(mx);
-                } else if (s instanceof ModeSetting m) {
-                    if (btn == 0) m.next();
-                    else if (btn == 1) m.prev();
-                }
-            }
-            case BIND -> {
-                if (btn == 0) listening = r.module();
-            }
-        }
-    }
-
-    private void updateSlider(int mx) {
-        if (sliderSetting == null || sliderW <= 0) return;
-        double ratio = Math.max(0, Math.min(1, (mx - sliderX) / (double) sliderW));
-        sliderSetting.set(sliderSetting.min() + ratio * (sliderSetting.max() - sliderSetting.min()));
-    }
-
     @Override
     public boolean mouseReleased(Click click) {
         baseView.release();
-        boolean save = dragMoved || sliderSetting != null;
+        boolean save = dragMoved || activeSlider != null || settingsChanged;
         dragPanel = null;
-        sliderSetting = null;
+        activeSlider = null;
         dragMoved = false;
+        settingsChanged = false;
         if (save) ConfigManager.saveAll();
         return true;
     }
@@ -579,20 +824,23 @@ public final class ClickGuiScreen extends Screen {
     @Override
     public boolean mouseDragged(Click click, double offsetX, double offsetY) {
         // Dragging is applied in render() using the live mouse position.
-        return dragPanel != null || sliderSetting != null;
+        return dragPanel != null || activeSlider != null;
     }
 
     @Override
     public boolean mouseScrolled(double mx, double my, double horizontal, double vertical) {
+        if (popup != null) {
+            if (Gfx.in((int) mx, (int) my, pCardX, pCardY, POP_W, pCardH)) popupScroll -= (float) vertical * 22f;
+            return true;
+        }
         if (tab == Tab.BASES) return baseView.scroll(mx, my, vertical);
         if (tab != Tab.PANELS) return false;
         for (int i = panels.size() - 1; i >= 0; i--) {
             Panel p = panels.get(i);
             if (!panelVisible(p)) continue;
             int shown = shownHeight(p);
-            if (Gfx.in((int) mx, (int) my, p.st.x, p.st.y + HEADER_H, PW, shown)) {
-                int vis = Math.min(p.contentH, MAX_CONTENT);
-                p.scroll = Math.max(0, Math.min(p.scroll - (float) vertical * 12f, Math.max(0, p.contentH - vis)));
+            if (Gfx.in((int) mx, (int) my, p.st.x, panelY(p) + HEADER_H, PW, shown)) {
+                p.scrollTarget -= (float) vertical * 28f;
                 return true;
             }
         }
@@ -617,6 +865,11 @@ public final class ClickGuiScreen extends Screen {
                 ConfigManager.saveAll();
                 listening = null;
             }
+            return true;
+        }
+
+        if (popup != null) {
+            if (key == GLFW.GLFW_KEY_ESCAPE) popup = null;
             return true;
         }
 
@@ -646,7 +899,7 @@ public final class ClickGuiScreen extends Screen {
 
     @Override
     public boolean charTyped(CharInput input) {
-        if (searchFocused) {
+        if (searchFocused && popup == null) {
             int cp = input.codepoint();
             if (cp >= 32 && cp != 127 && query.length() < 24) query += new String(Character.toChars(cp));
             return true;

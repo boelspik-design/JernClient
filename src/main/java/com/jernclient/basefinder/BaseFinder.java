@@ -4,6 +4,7 @@ import com.jernclient.JernClient;
 import com.jernclient.core.ModuleManager;
 import com.jernclient.module.BaseFinderModule;
 import com.jernclient.notify.NotificationManager;
+import com.jernclient.render.Gate;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.entity.Entity;
@@ -52,7 +53,7 @@ public final class BaseFinder {
 
     public static boolean running() {
         BaseFinderModule m = module();
-        return m != null && m.enabled() && sessionActive;
+        return m != null && m.enabled() && sessionActive && Gate.ok(MinecraftClient.getInstance());
     }
 
     public static String compass(double dx, double dz) {
@@ -122,6 +123,7 @@ public final class BaseFinder {
         BaseFinderModule m = module();
         if (m == null || !m.enabled() || !sessionActive) return;
         MinecraftClient mc = MinecraftClient.getInstance();
+        if (!Gate.ok(mc)) return;
         DimData dd = DIMS.computeIfAbsent(Dim.keyOf(world), DimData::new);
         enqueue(mc, world, chunk, dd, m);
     }
@@ -172,7 +174,7 @@ public final class BaseFinder {
         }
         if (!sessionActive) startSession(mc);
         BaseFinderModule m = module();
-        if (m == null || !m.enabled()) {
+        if (m == null || !m.enabled() || !Gate.ok(mc)) {
             wasRunning = false;
             return;
         }

@@ -26,6 +26,11 @@ public final class ModuleManager {
         register(new RegionMapModule());
         register(new StorageFinderModule());
         register(new BlockFinderModule());
+        // Visuals
+        register(new CrosshairModule());
+        register(new LowHealthModule());
+        // Misc
+        register(new FreecamModule());
         // Movement
         register(new ToggleSprintModule());
         // Client

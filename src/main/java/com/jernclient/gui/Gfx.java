@@ -81,6 +81,74 @@ public final class Gfx {
         }
     }
 
+
+    /** Thin chevron pointing right (collapsed) or left (back button). */
+    public static void chevronSide(DrawContext c, int cx, int cy, boolean right, int color) {
+        for (int i = 0; i < 4; i++) {
+            int col = right ? cx - 2 + i : cx + 1 - i;
+            rect(c, col, cy - 3 + i, 1, 2, color);
+            rect(c, col, cy + 2 - i, 1, 2, color);
+        }
+    }
+
+    /**
+     * Anti-aliasing-free line drawn as one filled run per row/column, so long lines cost
+     * only as many fills as their shorter side. Clipped to the screen first.
+     */
+    public static void line(DrawContext c, double x0, double y0, double x1, double y1, int color, int t, int w, int h) {
+        double dx = x1 - x0, dy = y1 - y0;
+        double t0 = 0, t1 = 1;
+        double[] p = {-dx, dx, -dy, dy};
+        double[] q = {x0, w - x0, y0, h - y0};
+        for (int i = 0; i < 4; i++) {
+            if (p[i] == 0) {
+                if (q[i] < 0) return;
+            } else {
+                double r = q[i] / p[i];
+                if (p[i] < 0) {
+                    if (r > t1) return;
+                    if (r > t0) t0 = r;
+                } else {
+                    if (r < t0) return;
+                    if (r < t1) t1 = r;
+                }
+            }
+        }
+        double ax = x0 + t0 * dx, ay = y0 + t0 * dy, bx = x0 + t1 * dx, by = y0 + t1 * dy;
+        double adx = Math.abs(bx - ax), ady = Math.abs(by - ay);
+        int th = Math.max(1, t);
+        if (adx >= ady) {
+            int ys = (int) Math.floor(Math.min(ay, by)), ye = (int) Math.floor(Math.max(ay, by));
+            for (int y = ys; y <= ye; y++) {
+                double xa, xb;
+                if (ady < 1e-6) {
+                    xa = Math.min(ax, bx);
+                    xb = Math.max(ax, bx);
+                } else {
+                    double ta = Math.max(0, Math.min(1, (y - ay) / (by - ay)));
+                    double tb = Math.max(0, Math.min(1, (y + 1 - ay) / (by - ay)));
+                    xa = ax + ta * (bx - ax);
+                    xb = ax + tb * (bx - ax);
+                    if (xa > xb) { double tmp = xa; xa = xb; xb = tmp; }
+                }
+                int x1i = (int) Math.floor(xa), x2i = Math.max(x1i + 1, (int) Math.ceil(xb));
+                c.fill(x1i, y, x2i, y + th, color);
+            }
+        } else {
+            int xs = (int) Math.floor(Math.min(ax, bx)), xe = (int) Math.floor(Math.max(ax, bx));
+            for (int x = xs; x <= xe; x++) {
+                double ya, yb;
+                double ta = Math.max(0, Math.min(1, (x - ax) / (bx - ax)));
+                double tb = Math.max(0, Math.min(1, (x + 1 - ax) / (bx - ax)));
+                ya = ay + ta * (by - ay);
+                yb = ay + tb * (by - ay);
+                if (ya > yb) { double tmp = ya; ya = yb; yb = tmp; }
+                int y1i = (int) Math.floor(ya), y2i = Math.max(y1i + 1, (int) Math.ceil(yb));
+                c.fill(x, y1i, x + th, y2i, color);
+            }
+        }
+    }
+
     /** Small solid triangle used for collapse arrows. */
     public static void triangle(DrawContext c, int cx, int cy, boolean down, int color) {
         for (int i = 0; i < 4; i++) {
