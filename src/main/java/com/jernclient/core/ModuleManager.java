@@ -18,6 +18,14 @@ public final class ModuleManager {
         register(new CoordinatesModule());
         register(new PerformanceHudModule());
         register(new KeystrokesModule());
+        register(new PlayerRadarModule());
+        // Base finding
+        register(new BaseFinderModule());
+        register(new BaseRadarModule());
+        register(new BaseListModule());
+        register(new RegionMapModule());
+        register(new StorageFinderModule());
+        register(new BlockFinderModule());
         // Movement
         register(new ToggleSprintModule());
         // Client

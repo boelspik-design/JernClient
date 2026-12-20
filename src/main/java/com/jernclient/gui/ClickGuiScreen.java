@@ -41,7 +41,7 @@ public final class ClickGuiScreen extends Screen {
     private static final int[] DEFAULT_Y = {54, 34, 74, 44};
 
     private enum Tab {
-        PANELS("Panels"), STATS("Stats"), CONFIG("Config");
+        PANELS("Panels"), BASES("Bases"), STATS("Stats"), CONFIG("Config");
         final String label;
         Tab(String l) { label = l; }
     }
@@ -70,6 +70,7 @@ public final class ClickGuiScreen extends Screen {
     private final List<Panel> panels = new ArrayList<>();
     private final List<Hit> hits = new ArrayList<>();
     private final Anim fade = new Anim(0f, 10f);
+    private final BaseFinderView baseView = new BaseFinderView();
     private Tab tab = Tab.PANELS;
     private String query = "";
     private boolean searchFocused;
@@ -129,6 +130,7 @@ public final class ClickGuiScreen extends Screen {
                 renderSearch(ctx);
                 renderPanels(ctx, mx, my);
             }
+            case BASES -> baseView.render(ctx, mx, my, 14, 44, width - 28, tabY() - 44 - 14);
             case STATS -> renderStats(ctx);
             case CONFIG -> renderConfig(ctx, mx, my);
         }
@@ -438,11 +440,11 @@ public final class ClickGuiScreen extends Screen {
 
     // -- tabs
 
-    private int tabX(Tab t) { return width / 2 - (3 * TAB_W) / 2 + t.ordinal() * TAB_W; }
+    private int tabX(Tab t) { return width / 2 - (Tab.values().length * TAB_W) / 2 + t.ordinal() * TAB_W; }
     private int tabY() { return height - 30; }
 
     private void renderTabs(DrawContext ctx, int mx, int my) {
-        int fx = tabX(Tab.PANELS) - 4, fy = tabY() - 4, fw = 3 * TAB_W + 8, fh = TAB_H + 8;
+        int fx = tabX(Tab.PANELS) - 4, fy = tabY() - 4, fw = Tab.values().length * TAB_W + 8, fh = TAB_H + 8;
         Gfx.roundRect(ctx, fx - 1, fy - 1, fw + 2, fh + 2, fh / 2 + 1, Theme.alpha(Theme.BORDER, 0.9f));
         Gfx.roundRect(ctx, fx, fy, fw, fh, fh / 2, Theme.alpha(Theme.BG_SECOND, 0.96f));
         for (Tab t : Tab.values()) {
@@ -468,6 +470,11 @@ public final class ClickGuiScreen extends Screen {
                 searchFocused = false;
                 return true;
             }
+        }
+
+        if (tab == Tab.BASES) {
+            baseView.click(mx, my, btn);
+            return true;
         }
 
         if (tab == Tab.CONFIG) {
@@ -560,6 +567,7 @@ public final class ClickGuiScreen extends Screen {
 
     @Override
     public boolean mouseReleased(Click click) {
+        baseView.release();
         boolean save = dragMoved || sliderSetting != null;
         dragPanel = null;
         sliderSetting = null;
@@ -576,6 +584,7 @@ public final class ClickGuiScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double mx, double my, double horizontal, double vertical) {
+        if (tab == Tab.BASES) return baseView.scroll(mx, my, vertical);
         if (tab != Tab.PANELS) return false;
         for (int i = panels.size() - 1; i >= 0; i--) {
             Panel p = panels.get(i);

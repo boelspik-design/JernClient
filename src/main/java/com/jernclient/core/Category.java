@@ -3,6 +3,7 @@ package com.jernclient.core;
 public enum Category {
     MOVEMENT("Movement", "M"),
     HUD("HUD", "H"),
+    BASE_FINDING("Base Finding", "B"),
     CLIENT("Client", "C");
 
     public final String title;

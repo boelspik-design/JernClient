@@ -1,5 +1,6 @@
 package com.jernclient;
 
+import com.jernclient.basefinder.BaseFinder;
 import com.jernclient.config.ConfigManager;
 import com.jernclient.core.Module;
 import com.jernclient.core.ModuleManager;
@@ -8,6 +9,7 @@ import com.jernclient.input.KeybindManager;
 import com.jernclient.notify.NotificationManager;
 import com.jernclient.perf.PerfMonitor;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientChunkEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
@@ -36,7 +38,17 @@ public final class JernClient implements ClientModInitializer {
         ConfigManager.load();
 
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
-        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> ConfigManager.saveAll());
+        ClientChunkEvents.CHUNK_LOAD.register((world, chunk) -> {
+            try {
+                BaseFinder.onChunkLoad(world, chunk);
+            } catch (RuntimeException e) {
+                LOGGER.error("Base finder chunk intake failed", e);
+            }
+        });
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+            ConfigManager.saveAll();
+            BaseFinder.shutdown();
+        });
         HudElementRegistry.attachElementAfter(
                 VanillaHudElements.MISC_OVERLAYS,
                 Identifier.of(MOD_ID, "hud"),
@@ -48,6 +60,7 @@ public final class JernClient implements ClientModInitializer {
     private void onTick(MinecraftClient mc) {
         try {
             KeybindManager.tick(mc);
+            BaseFinder.tick(mc);
             for (Module m : ModuleManager.all()) {
                 if (m.enabled()) m.onTick(mc);
             }

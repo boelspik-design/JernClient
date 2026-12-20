@@ -15,7 +15,12 @@ public abstract class HudModule extends Module {
 
     protected HudModule(String name, String description, boolean defaultEnabled,
                         String defaultAnchor, int defX, int defY) {
-        super(name, description, Category.HUD, defaultEnabled);
+        this(name, description, Category.HUD, defaultEnabled, defaultAnchor, defX, defY);
+    }
+
+    protected HudModule(String name, String description, Category category, boolean defaultEnabled,
+                        String defaultAnchor, int defX, int defY) {
+        super(name, description, category, defaultEnabled);
         anchor = add(new ModeSetting("Anchor", defaultAnchor, "Top Left", "Top Right", "Bottom Left", "Bottom Right"));
         offsetX = add(new NumberSetting("Offset X", defX, 0, 400, 1));
         offsetY = add(new NumberSetting("Offset Y", defY, 0, 400, 1));
