@@ -1,15 +1,15 @@
 package com.jernclient.render;
 
 import com.jernclient.gui.Gfx;
+import com.jernclient.gui.Theme;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.entity.Entity;
 import net.minecraft.util.math.Vec3d;
 
 /**
- * Draws 3D boxes and lines as a 2D overlay using camera-space projection with proper near-plane
- * clipping (prevents flipping/spinning when flying close or through boxes) and zero per-box
- * array allocations.
+ * Draws 3D boxes, translucent fills, floating labels, and tracers as a 2D overlay
+ * using camera-space projection with proper near-plane clipping and zero per-box allocations.
  */
 public final class Overlay3D {
     private static final double NEAR = 0.08;
@@ -26,7 +26,6 @@ public final class Overlay3D {
     public final int w, h;
     private final double halfW, halfH;
 
-    // Reusable scratch buffers (zero allocations per box)
     private final double[] px8 = new double[8];
     private final double[] py8 = new double[8];
     private final double[] pz8 = new double[8];
@@ -46,7 +45,6 @@ public final class Overlay3D {
         fz = Math.cos(yaw) * Math.cos(pitch);
         rx = -Math.cos(yaw);
         rz = -Math.sin(yaw);
-        // up = right x forward
         ux = -rz * fy;
         uy = rz * fx - rx * fz;
         uz = rx * fy;
@@ -66,17 +64,14 @@ public final class Overlay3D {
         if (e == null) return null;
         Vec3d pos = e.getCameraPosVec(tickDelta);
         return new Overlay3D(
-                ctx,
-                pos,
-                e.getYaw(tickDelta),
-                e.getPitch(tickDelta),
+                ctx, pos, e.getYaw(tickDelta), e.getPitch(tickDelta),
                 mc.options.getFov().getValue(),
                 mc.getWindow().getScaledWidth(),
                 mc.getWindow().getScaledHeight()
         );
     }
 
-    /** @return {screenX, screenY, depth}; depth <= 0 means behind the camera */
+    /** @return {screenX, screenY, depth}; depth <= NEAR means behind the camera */
     public double[] project(double x, double y, double z) {
         double dx = x - cx, dy = y - cy, dz = z - cz;
         double px = dx * rx + dz * rz;
@@ -91,7 +86,6 @@ public final class Overlay3D {
         return new double[] {halfW + (px / len) * w * 1.5, halfH - (py / len) * h * 1.5, pz};
     }
 
-    /** Draws a line in camera space with exact near-plane clipping. */
     private void drawClippedEdge(double ax, double ay, double az, double bx, double by, double bz, int color, int thick) {
         boolean aIn = az > NEAR;
         boolean bIn = bz > NEAR;
@@ -99,13 +93,13 @@ public final class Overlay3D {
 
         if (!aIn) {
             double t = (NEAR - az) / (bz - az);
-            ax = ax + (bx - ax) * t;
-            ay = ay + (by - ay) * t;
+            ax += (bx - ax) * t;
+            ay += (by - ay) * t;
             az = NEAR;
         } else if (!bIn) {
             double t = (NEAR - bz) / (az - bz);
-            bx = bx + (ax - bx) * t;
-            by = by + (ay - by) * t;
+            bx += (ax - bx) * t;
+            by += (ay - by) * t;
             bz = NEAR;
         }
 
@@ -114,12 +108,10 @@ public final class Overlay3D {
         double sx1 = (bx / bz * invTanHalfAspect * 0.5 + 0.5) * w;
         double sy1 = (0.5 - by / bz * invTanHalf * 0.5) * h;
 
-        // Fast screen-bounds reject
         if ((sx0 < -2 && sx1 < -2) || (sx0 > w + 2 && sx1 > w + 2)
                 || (sy0 < -2 && sy1 < -2) || (sy0 > h + 2 && sy1 > h + 2)) {
             return;
         }
-
         Gfx.line(ctx, sx0, sy0, sx1, sy1, color, thick, w, h);
     }
 
@@ -133,16 +125,15 @@ public final class Overlay3D {
         );
     }
 
-    /** Wireframe box around one block. */
     public void blockBox(int bx, int by, int bz, int color, int thick) {
         box(bx, by, bz, bx + 1, by + 1, bz + 1, color, thick);
     }
 
-    public void box(double x0, double y0, double z0, double x1, double y1, double z1, int color, int thick) {
-        double dx0 = x0 - cx, dy0 = y0 - cy, dz0 = z0 - cz;
-        double dx1 = x1 - cx, dy1 = y1 - cy, dz1 = z1 - cz;
+    /** Fast translucent box fill + optional outline in a single projection pass. */
+    public void blockEsp(int bx, int by, int bz, boolean fill, boolean outline, int fillColor, int outlineColor, int thick) {
+        double dx0 = bx - cx, dy0 = by - cy, dz0 = bz - cz;
+        double dx1 = dx0 + 1.0, dy1 = dy0 + 1.0, dz1 = dz0 + 1.0;
 
-        // Transform all 8 corners into camera space without allocating any arrays
         boolean anyIn = false;
         boolean allIn = true;
         double minX = Double.POSITIVE_INFINITY, maxX = Double.NEGATIVE_INFINITY;
@@ -177,25 +168,54 @@ public final class Overlay3D {
         }
 
         if (!anyIn) return;
-        // If all corners are in front of the camera and outside the screen, skip the whole box
         if (allIn && (maxX < -2 || minX > w + 2 || maxY < -2 || minY > h + 2)) return;
 
-        for (int[] e : EDGES) {
-            int a = e[0], b = e[1];
-            if (pz8[a] > NEAR && pz8[b] > NEAR) {
-                double sx0 = sx8[a], sy0 = sy8[a], sx1 = sx8[b], sy1 = sy8[b];
-                if ((sx0 < -2 && sx1 < -2) || (sx0 > w + 2 && sx1 > w + 2)
-                        || (sy0 < -2 && sy1 < -2) || (sy0 > h + 2 && sy1 > h + 2)) {
-                    continue;
+        // Lightweight translucent box overlay when all corners are visible
+        if (fill && allIn && (maxX - minX) < w && (maxY - minY) < h) {
+            int fx0 = Math.max(0, (int) Math.floor(minX));
+            int fy0 = Math.max(0, (int) Math.floor(minY));
+            int fw = Math.min(w, (int) Math.ceil(maxX)) - fx0;
+            int fh = Math.min(h, (int) Math.ceil(maxY)) - fy0;
+            if (fw > 1 && fh > 1) {
+                Gfx.rect(ctx, fx0, fy0, fw, fh, fillColor);
+            }
+        }
+
+        if (outline) {
+            for (int[] e : EDGES) {
+                int a = e[0], b = e[1];
+                if (pz8[a] > NEAR && pz8[b] > NEAR) {
+                    double sx0 = sx8[a], sy0 = sy8[a], sx1 = sx8[b], sy1 = sy8[b];
+                    if ((sx0 < -2 && sx1 < -2) || (sx0 > w + 2 && sx1 > w + 2)
+                            || (sy0 < -2 && sy1 < -2) || (sy0 > h + 2 && sy1 > h + 2)) {
+                        continue;
+                    }
+                    Gfx.line(ctx, sx0, sy0, sx1, sy1, outlineColor, thick, w, h);
+                } else {
+                    drawClippedEdge(px8[a], py8[a], pz8[a], px8[b], py8[b], pz8[b], outlineColor, thick);
                 }
-                Gfx.line(ctx, sx0, sy0, sx1, sy1, color, thick, w, h);
-            } else {
-                drawClippedEdge(px8[a], py8[a], pz8[a], px8[b], py8[b], pz8[b], color, thick);
             }
         }
     }
 
-    /** Line from a screen origin ("Crosshair", "Bottom", "Top") to a world point. */
+    public void box(double x0, double y0, double z0, double x1, double y1, double z1, int color, int thick) {
+        blockEsp((int) Math.floor(x0), (int) Math.floor(y0), (int) Math.floor(z0), false, true, 0, color, thick);
+    }
+
+    /** Crisp floating label centered above a world coordinate. */
+    public void label(String text, double x, double y, double z, int textColor, float alpha) {
+        double[] p = project(x, y, z);
+        if (p[2] <= NEAR) return;
+        if (p[0] < -40 || p[0] > w + 40 || p[1] < -20 || p[1] > h + 20) return;
+
+        int tw = Gfx.width(text);
+        int lx = (int) Math.round(p[0]) - tw / 2;
+        int ly = (int) Math.round(p[1]) - 10;
+
+        Gfx.roundRect(ctx, lx - 3, ly - 2, tw + 6, 11, 3, Theme.alpha(Theme.BG_SECOND, 0.72f * alpha));
+        Gfx.text(ctx, text, lx, ly, Theme.alpha(textColor, alpha));
+    }
+
     public void tracer(String origin, double x, double y, double z, int color, int thick) {
         double[] p = project(x, y, z);
         double ox = halfW;
