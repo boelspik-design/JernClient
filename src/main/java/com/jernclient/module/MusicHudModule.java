@@ -21,12 +21,16 @@ import java.util.concurrent.TimeUnit;
 public final class MusicHudModule extends Module implements HudOverlay {
     private final NumberSetting posX = add(new NumberSetting("X", 8, 0, 1000, 2));
     private final NumberSetting posY = add(new NumberSetting("Y", 8, 0, 600, 2));
-    private final NumberSetting width = add(new NumberSetting("Width", 170, 120, 260, 5));
+    private final NumberSetting width = add(new NumberSetting("Width", 210, 150, 300, 5));
+    private final BoolSetting showLyrics = add(new BoolSetting("Show lyrics area", true));
     private final BoolSetting hideWhenPaused = add(new BoolSetting("Hide when idle", false));
 
     private static volatile String trackTitle = "Nothing playing";
     private static volatile String trackArtist = "Spotify / YT Music";
     private static volatile boolean isPlaying = false;
+    private static volatile long positionSec = 0;
+    private static volatile long durationSec = 0;
+    private static volatile long lastPollMs = 0;
     private static volatile boolean pollerStarted = false;
 
     private static ScheduledExecutorService executor;
@@ -39,7 +43,6 @@ public final class MusicHudModule extends Module implements HudOverlay {
     private static synchronized void startPoller() {
         if (pollerStarted) return;
         pollerStarted = true;
-        // Only run SMTC PowerShell query on Windows
         String os = System.getProperty("os.name", "").toLowerCase();
         if (!os.contains("win")) return;
 
@@ -62,7 +65,10 @@ public final class MusicHudModule extends Module implements HudOverlay {
                     + "if ($s) { "
                     + "  $p = Await ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties]); "
                     + "  $st = $s.GetPlaybackInfo().PlaybackStatus; "
-                    + "  Write-Output \"$st|||$($p.Title)|||$($p.Artist)\" "
+                    + "  $tl = $s.GetTimelineProperties(); "
+                    + "  $pos = [int][Math]::Floor($tl.Position.TotalSeconds); "
+                    + "  $end = [int][Math]::Floor($tl.EndTime.TotalSeconds); "
+                    + "  Write-Output ($st.ToString() + '|||' + $p.Title + '|||' + $p.Artist + '|||' + $pos + '|||' + $end) "
                     + "}";
 
             ProcessBuilder pb = new ProcessBuilder("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps);
@@ -73,13 +79,20 @@ public final class MusicHudModule extends Module implements HudOverlay {
                 String line;
                 while ((line = br.readLine()) != null) {
                     if (line.contains("|||")) {
-                        String[] parts = line.split("\\|\\|\\|", 3);
+                        String[] parts = line.split("\\|\\|\\|", 5);
                         String status = parts[0].trim();
                         String title = parts.length > 1 ? parts[1].trim() : "";
                         String artist = parts.length > 2 ? parts[2].trim() : "";
+                        long pos = parseLongSafe(parts.length > 3 ? parts[3].trim() : "0");
+                        long dur = parseLongSafe(parts.length > 4 ? parts[4].trim() : "0");
+
                         isPlaying = "Playing".equalsIgnoreCase(status);
                         trackTitle = title.isEmpty() ? "Unknown track" : title;
                         trackArtist = artist.isEmpty() ? "Unknown artist" : artist;
+                        positionSec = Math.max(0, pos);
+                        durationSec = Math.max(0, dur);
+                        lastPollMs = System.currentTimeMillis();
+
                         proc.waitFor(2, TimeUnit.SECONDS);
                         return;
                     }
@@ -90,6 +103,16 @@ public final class MusicHudModule extends Module implements HudOverlay {
         } catch (Exception ignored) {
             isPlaying = false;
         }
+    }
+
+    private static long parseLongSafe(String s) {
+        try { return Long.parseLong(s); } catch (NumberFormatException e) { return 0; }
+    }
+
+    private static String formatTime(long totalSeconds) {
+        long m = totalSeconds / 60;
+        long s = totalSeconds % 60;
+        return m + ":" + (s < 10 ? "0" : "") + s;
     }
 
     private static String trimToWidth(String text, int maxW) {
@@ -112,39 +135,76 @@ public final class MusicHudModule extends Module implements HudOverlay {
         int x = posX.intValue();
         int y = posY.intValue();
         int w = width.intValue();
-        int h = 38;
+        boolean lyrics = showLyrics.get();
+        int h = lyrics ? 94 : 58;
 
-        // Card background using JernClient's exact current theme colors
-        Gfx.roundRect(ctx, x, y, w, h, 4, Theme.alpha(Theme.BG_SECOND, 0.82f));
+        // Main rounded card using JernClient's exact theme colors
+        Gfx.roundRect(ctx, x, y, w, h, 6, Theme.alpha(Theme.BG_SECOND, 0.85f));
         Gfx.border(ctx, x, y, w, h, Theme.alpha(Theme.BORDER, 0.9f));
-        Gfx.rect(ctx, x + 1, y, w - 2, 1, Theme.alpha(Theme.ELECTRIC, 0.75f));
+        Gfx.rect(ctx, x + 6, y, w - 12, 1, Theme.alpha(Theme.ELECTRIC, 0.75f));
 
-        // Album/music icon box on the left
-        int iconSize = 26;
-        int ix = x + 6;
-        int iy = y + 6;
-        Gfx.roundRect(ctx, ix, iy, iconSize, iconSize, 3, Theme.alpha(Theme.ELECTRIC, 0.18f));
+        // 1. Top row: Rounded icon box + Title/Artist + 4-bar equalizer
+        int iconSize = 28;
+        int ix = x + 8;
+        int iy = y + 8;
+        Gfx.roundRect(ctx, ix, iy, iconSize, iconSize, 5, Theme.alpha(Theme.ELECTRIC, 0.16f));
         Gfx.border(ctx, ix, iy, iconSize, iconSize, Theme.alpha(Theme.ELECTRIC, 0.55f));
-        Gfx.textCentered(ctx, isPlaying ? "♪" : "II", ix + iconSize / 2, iy + 9, Theme.ELECTRIC);
+        Gfx.textCentered(ctx, isPlaying ? "♪" : "II", ix + iconSize / 2, iy + 10, Theme.ELECTRIC);
 
-        // Track title & artist
-        int textX = ix + iconSize + 7;
-        int maxTextW = w - (textX - x) - 8;
-        String title = trimToWidth(trackTitle, maxTextW);
-        String artist = trimToWidth(trackArtist, maxTextW);
+        // 4-bar animated equalizer on the far right
+        int eqX = x + w - 22;
+        int eqBaseY = iy + 19;
+        double t = System.nanoTime() / 180_000_000.0;
+        for (int i = 0; i < 4; i++) {
+            int barH = isPlaying
+                    ? 3 + (int) Math.round((Math.sin(t + i * 1.4) * 0.5 + 0.5) * 9)
+                    : 3;
+            int bx = eqX + i * 4;
+            Gfx.rect(ctx, bx, eqBaseY - barH, 2, barH, Theme.ELECTRIC);
+        }
 
-        Gfx.text(ctx, title, textX, y + 7, 0xFFFFFFFF);
-        Gfx.text(ctx, artist, textX, y + 18, Theme.alpha(0xFFB8C7D9, 0.9f));
+        // Song title & artist (uppercase to match the screenshot look)
+        int textX = ix + iconSize + 8;
+        int maxTextW = (eqX - textX) - 6;
+        String title = trimToWidth(trackTitle.toUpperCase(), Math.max(20, maxTextW));
+        String artist = trimToWidth(trackArtist.toUpperCase(), Math.max(20, maxTextW));
 
-        // Thin animated equalizer/status bar at the bottom
-        int barX = textX;
-        int barY = y + 30;
-        int barW = maxTextW;
-        Gfx.rect(ctx, barX, barY, barW, 2, Theme.alpha(Theme.BORDER, 0.6f));
-        if (isPlaying) {
-            double wave = (Math.sin(System.nanoTime() / 250_000_000.0) * 0.5 + 0.5);
-            int fillW = (int) Math.max(12, barW * (0.25 + wave * 0.65));
+        Gfx.text(ctx, title, textX, iy + 4, 0xFFFFFFFF);
+        Gfx.text(ctx, artist, textX, iy + 15, Theme.alpha(0xFFB8C7D9, 0.85f));
+
+        // 2. Middle row: Elapsed time — Progress bar — Total duration
+        long livePos = positionSec;
+        if (isPlaying && lastPollMs > 0) {
+            livePos += (System.currentTimeMillis() - lastPollMs) / 1000L;
+        }
+        if (durationSec > 0 && livePos > durationSec) livePos = durationSec;
+
+        String posStr = formatTime(livePos);
+        String durStr = durationSec > 0 ? formatTime(durationSec) : "--:--";
+        int timeY = y + 44;
+
+        Gfx.text(ctx, posStr, x + 8, timeY, Theme.alpha(0xFFB8C7D9, 0.9f));
+        Gfx.textRight(ctx, durStr, x + w - 8, timeY, Theme.alpha(0xFFB8C7D9, 0.9f));
+
+        int barX = x + 8 + Gfx.width(posStr) + 6;
+        int barRight = x + w - 8 - Gfx.width(durStr) - 6;
+        int barW = Math.max(20, barRight - barX);
+        int barY = timeY + 3;
+
+        Gfx.rect(ctx, barX, barY, barW, 2, Theme.alpha(Theme.BORDER, 0.7f));
+        float progress = durationSec > 0 ? (float) livePos / durationSec : 0f;
+        int fillW = Math.max(progress > 0 ? 2 : 0, Math.round(barW * progress));
+        if (fillW > 0) {
             Gfx.rect(ctx, barX, barY, fillW, 2, Theme.ELECTRIC);
+        }
+
+        // 3. Bottom row: 3-line lyrics area (optional toggle)
+        if (lyrics) {
+            int ly = y + 58;
+            int maxLyricW = w - 16;
+            Gfx.text(ctx, trimToWidth("LYRICS UNAVAILABLE", maxLyricW), x + 8, ly, Theme.alpha(0xFF9FB0C4, 0.45f));
+            Gfx.text(ctx, trimToWidth(isPlaying ? "NOW PLAYING: " + trackTitle.toUpperCase() : "PAUSED", maxLyricW), x + 8, ly + 11, 0xFFFFFFFF);
+            Gfx.text(ctx, trimToWidth(trackArtist.toUpperCase(), maxLyricW), x + 8, ly + 22, Theme.alpha(0xFF9FB0C4, 0.45f));
         }
     }
 }
