@@ -19,27 +19,42 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 
-/** High-FPS Storage ESP: cached nearest-first sorting, distance-faded outlines/tracers, and a clean HUD card. */
+/** Advanced Storage ESP with per-type toggles, floating labels, filled box/outline/tracer modes, and zero-lag caching. */
 public final class StorageFinderModule extends HudModule implements HudOverlay {
     private static final int[] KIND_COLORS = {
             0xFFC24D, // Chest
-            0xD9954A, // Trapped / Barrel
+            0xD9954A, // Trapped Chest / Barrel
             0xB27CFF, // Ender Chest
-            0xFF6AC1, // Shulker
+            0xFF6AC1, // Shulker Box
             0xFF7A59, // Furnace / Hopper
             0x9AA7B8  // Other
     };
 
+    // General & performance settings
     private final BoolSetting showHud = add(new BoolSetting("Show in HUD", true));
     private final NumberSetting radius = add(new NumberSetting("Radius (chunks)", 6, 1, 12, 1));
+    private final NumberSetting maxDistance = add(new NumberSetting("Render distance", 96, 16, 192, 8));
     private final NumberSetting maxEntries = add(new NumberSetting("HUD entries", 5, 0, 10, 1));
+
+    // ESP Style settings
+    private final BoolSetting boxFill = add(new BoolSetting("Box ESP fill", true));
+    private final BoolSetting showLabels = add(new BoolSetting("Show type labels", true));
+    private final NumberSetting labelDist = add(new NumberSetting("Label distance", 32, 8, 96, 4));
     private final BoolSetting byType = add(new BoolSetting("Color by type", true));
     private final BoolSetting distFade = add(new BoolSetting("Distance fade", true));
     private final BoolSetting pulseNearest = add(new BoolSetting("Pulse nearest", true));
+
+    // Individual storage type toggles
+    private final BoolSetting showChests = add(new BoolSetting("Chests", true));
+    private final BoolSetting showBarrels = add(new BoolSetting("Trapped / Barrels", true));
+    private final BoolSetting showEnder = add(new BoolSetting("Ender Chests", true));
+    private final BoolSetting showShulkers = add(new BoolSetting("Shulker Boxes", true));
+    private final BoolSetting showUtility = add(new BoolSetting("Furnaces / Hoppers", true));
+    private final BoolSetting showOther = add(new BoolSetting("Other storage", true));
+
     private final EspStyle style = new EspStyle(this, Theme.ELECTRIC & 0xFFFFFF);
 
-    // Cached state so renderOverlay() and drawHud() NEVER copy or sort lists every frame
-    private record CachedSpot(StorageScanner.Spot spot, double distSq, double dist, String shortLabel, String dir, String coords, int rgb) {}
+    private record CachedSpot(StorageScanner.Spot spot, double dist, String shortLabel, String dir, String coords, int rgb) {}
     private record HudCount(String label, int count, int rgb) {}
 
     private volatile List<CachedSpot> renderCache = List.of();
@@ -53,9 +68,27 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
     private double lastSortX = Double.NaN, lastSortY = Double.NaN, lastSortZ = Double.NaN;
 
     public StorageFinderModule() {
-        super("Storage ESP", "Outlines and tracers for chests, barrels, shulkers and other storage in loaded chunks.",
-              Category.BASE_FINDING, false, "Top Right", 4, 180);
+        super("Storage ESP", "Highlights chests, barrels, shulkers, ender chests and more with custom colors and labels.",
+                Category.BASE_FINDING, false, "Top Right", 4, 180);
     }
+
+    private boolean isKindEnabled(StorageScanner.Kind k) {
+        return switch (k.ordinal()) {
+            case 0 -> showChests.get();
+            case 1 -> showBarrels.get();
+            case 2 -> showEnder.get();
+            case 3 -> showShulkers.get();
+            case 4 -> showUtility.get();
+            default -> showOther.get();
+        };
+    }
+
+    private static int colorFor(StorageScanner.Kind kind) {
+        int ord = kind.ordinal();
+        return ord >= 0 && ord < KIND_COLORS.length ? KIND_COLORS[ord] : (Theme.ELECTRIC & 0xFFFFFF);
+    }
+
+    private static double sq(double v) { return v * v; }
 
     @Override
     public void onTick(MinecraftClient mc) {
@@ -67,65 +100,68 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             return;
         }
 
-        // 1. Scan chunks only every 10 ticks (0.5s)
         boolean scanned = false;
         if (tickCounter++ % 10 == 0) {
             StorageScanner.update(mc, radius.intValue());
             scanned = true;
         }
 
-        // 2. Re-sort & rebuild HUD cache only when we scanned OR moved > 1.5 blocks
         double px = mc.player.getX(), py = mc.player.getY(), pz = mc.player.getZ();
         double movedSq = Double.isNaN(lastSortX) ? 999.0 : sq(px - lastSortX) + sq(py - lastSortY) + sq(pz - lastSortZ);
         if (scanned || movedSq > 2.25) {
             lastSortX = px;
             lastSortY = py;
             lastSortZ = pz;
-            rebuildCaches(mc, px, py, pz);
+            rebuildCaches(px, py, pz);
         }
     }
 
-    private void rebuildCaches(MinecraftClient mc, double px, double py, double pz) {
+    private void rebuildCaches(double px, double py, double pz) {
         List<StorageScanner.Spot> raw = StorageScanner.spots();
+        double maxD = maxDistance.get();
+        double maxDSq = maxD * maxD;
+
+        List<StorageScanner.Spot> filtered = new ArrayList<>();
+        for (StorageScanner.Spot s : raw) {
+            if (!isKindEnabled(s.kind())) continue;
+            if (sq(s.x() + 0.5 - px) + sq(s.y() + 0.5 - py) + sq(s.z() + 0.5 - pz) <= maxDSq) {
+                filtered.add(s);
+            }
+        }
+
+        filtered.sort(Comparator.comparingDouble(s -> sq(s.x() + 0.5 - px) + sq(s.y() + 0.5 - py) + sq(s.z() + 0.5 - pz)));
+
         int maxRender = Math.max(1, style.maxTargets.intValue());
         int maxHud = Math.max(0, maxEntries.intValue());
-        int needed = Math.max(maxRender, maxHud);
+        int limit = Math.min(Math.max(maxRender, maxHud), filtered.size());
 
-        // Sort once per rebuild instead of 4x per frame
-        List<StorageScanner.Spot> sorted = new ArrayList<>(raw);
-        sorted.sort(Comparator.comparingDouble(s -> sq(s.x() + 0.5 - px) + sq(s.y() + 0.5 - py) + sq(s.z() + 0.5 - pz)));
-
-        int limit = Math.min(needed, sorted.size());
         List<CachedSpot> nextRender = new ArrayList<>(Math.min(maxRender, limit));
         List<CachedSpot> nextHud = new ArrayList<>(Math.min(maxHud, limit));
 
         for (int i = 0; i < limit; i++) {
-            StorageScanner.Spot s = sorted.get(i);
+            StorageScanner.Spot s = filtered.get(i);
             double dx = s.x() + 0.5 - px;
             double dy = s.y() + 0.5 - py;
             double dz = s.z() + 0.5 - pz;
-            double dSq = dx * dx + dy * dy + dz * dz;
-            double d = Math.sqrt(dSq);
+            double d = Math.sqrt(dx * dx + dy * dy + dz * dz);
             int rgb = byType.get() ? colorFor(s.kind()) : style.color.rgb();
             String shortLabel = s.kind().label.split(" ")[0];
             String dir = BaseFinder.compass(dx, dz) + " " + BaseFinder.fmtDist(Math.sqrt(dx * dx + dz * dz));
             String coords = s.x() + ", " + s.y() + ", " + s.z();
-            CachedSpot cs = new CachedSpot(s, dSq, d, shortLabel, dir, coords, rgb);
+            CachedSpot cs = new CachedSpot(s, d, shortLabel, dir, coords, rgb);
             if (i < maxRender) nextRender.add(cs);
             if (i < maxHud) nextHud.add(cs);
         }
 
-        // Precompute counts per type
         List<HudCount> nextCounts = new ArrayList<>();
         for (StorageScanner.Kind k : StorageScanner.Kind.values()) {
+            if (!isKindEnabled(k)) continue;
             int c = StorageScanner.count(k);
             if (c > 0) {
-                int rgb = byType.get() ? colorFor(k) : style.color.rgb();
-                nextCounts.add(new HudCount(k.label, c, rgb));
+                nextCounts.add(new HudCount(k.label, c, byType.get() ? colorFor(k) : style.color.rgb()));
             }
         }
 
-        // Precompute HUD dimensions once so hudWidth/hudHeight are O(1)
         int w = Gfx.width("STORAGE ESP") + 28;
         int rows = 0;
         if (nextCounts.isEmpty()) {
@@ -133,48 +169,41 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             rows = 1;
         } else {
             for (HudCount hc : nextCounts) {
-                int rowW = 10 + Gfx.width(hc.label) + 14 + Gfx.width(String.valueOf(hc.count)) + 14;
-                w = Math.max(w, rowW);
+                w = Math.max(w, 10 + Gfx.width(hc.label) + 14 + Gfx.width(String.valueOf(hc.count)) + 14);
                 rows++;
             }
-            if (!nextHud.isEmpty()) {
-                for (CachedSpot cs : nextHud) {
-                    String line = cs.shortLabel + "  " + cs.dir + "  " + cs.coords;
-                    w = Math.max(w, 10 + Gfx.width(line) + 14);
-                    rows++;
-                }
+            for (CachedSpot cs : nextHud) {
+                w = Math.max(w, 10 + Gfx.width(cs.shortLabel + "  " + cs.dir + "  " + cs.coords) + 14);
+                rows++;
             }
         }
-        int h = 19 + rows * 11 + (nextHud.isEmpty() || nextCounts.isEmpty() ? 4 : 10);
 
         renderCache = nextRender;
         countCache = nextCounts;
         hudEntryCache = nextHud;
         cachedHudW = w;
-        cachedHudH = h;
+        cachedHudH = 19 + rows * 11 + (nextHud.isEmpty() || nextCounts.isEmpty() ? 4 : 10);
     }
-
-    private static int colorFor(StorageScanner.Kind kind) {
-        int ord = kind.ordinal();
-        return ord >= 0 && ord < KIND_COLORS.length ? KIND_COLORS[ord] : (Theme.ELECTRIC & 0xFFFFFF);
-    }
-
-    private static double sq(double v) { return v * v; }
 
     @Override
     public void renderOverlay(DrawContext ctx, MinecraftClient mc, float tickDelta) {
-        if (!gateOk || (!style.outline.get() && !style.tracer.get())) return;
+        if (!gateOk) return;
+        boolean doFill = boxFill.get();
+        boolean doOutline = style.outline.get();
+        boolean doTracer = style.tracer.get();
+        boolean doLabels = showLabels.get();
+        if (!doFill && !doOutline && !doTracer && !doLabels) return;
+
         List<CachedSpot> list = renderCache;
         if (list.isEmpty()) return;
 
         Overlay3D o = Overlay3D.begin(ctx, mc, tickDelta);
         if (o == null) return;
 
-        boolean drawBox = style.outline.get();
-        boolean drawTracer = style.tracer.get();
         String origin = style.origin.get();
         int lineW = style.width.intValue();
-        double maxDist = radius.intValue() * 16.0;
+        double maxD = maxDistance.get();
+        double lblD = labelDist.get();
         boolean fade = distFade.get();
         boolean pulse = pulseNearest.get();
         float pulseWave = pulse ? (float) (0.78 + 0.22 * Math.sin(System.nanoTime() / 220_000_000.0)) : 1.0f;
@@ -183,72 +212,57 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             CachedSpot cs = list.get(i);
             StorageScanner.Spot s = cs.spot;
 
-            // Smooth distance alpha fade (closest stays 100%, far edge fades softly to 28%)
             float alpha = 1.0f;
-            if (fade && maxDist > 1.0) {
-                float t = (float) Math.min(1.0, cs.dist / maxDist);
-                alpha = 1.0f - (t * 0.72f);
+            if (fade && maxD > 1.0) {
+                alpha = 1.0f - ((float) Math.min(1.0, cs.dist / maxD) * 0.72f);
             }
             if (i == 0 && pulse) alpha = Math.min(1.0f, alpha * pulseWave);
 
-            int boxCol = Theme.alpha(0xFF000000 | cs.rgb, alpha);
-            int tracerCol = Theme.alpha(0xFF000000 | cs.rgb, alpha * 0.68f);
+            int base = 0xFF000000 | cs.rgb;
+            int outlineCol = Theme.alpha(base, alpha);
+            int fillCol = Theme.alpha(base, alpha * 0.16f);
 
-            if (drawBox) {
-                o.blockBox(s.x(), s.y(), s.z(), boxCol, lineW);
+            if (doFill || doOutline) {
+                o.blockEsp(s.x(), s.y(), s.z(), doFill, doOutline, fillCol, outlineCol, lineW);
             }
-            if (drawTracer) {
-                o.tracer(origin, s.x() + 0.5, s.y() + 0.5, s.z() + 0.5, tracerCol, lineW);
+            if (doTracer) {
+                o.tracer(origin, s.x() + 0.5, s.y() + 0.5, s.z() + 0.5, Theme.alpha(base, alpha * 0.65f), lineW);
+            }
+            if (doLabels && cs.dist <= lblD) {
+                o.label(cs.shortLabel, s.x() + 0.5, s.y() + 1.25, s.z() + 0.5, base, alpha);
             }
         }
     }
 
-    @Override
-    protected int hudWidth(MinecraftClient mc) {
+    @Override protected int hudWidth(MinecraftClient mc) {
         if (!showHud.get()) return 0;
-        if (!gateOk) return Gfx.width(Gate.MESSAGE) + 16;
-        return cachedHudW;
+        return !gateOk ? Gfx.width(Gate.MESSAGE) + 16 : cachedHudW;
     }
 
-    @Override
-    protected int hudHeight(MinecraftClient mc) {
+    @Override protected int hudHeight(MinecraftClient mc) {
         if (!showHud.get()) return 0;
-        if (!gateOk) return 32;
-        return cachedHudH;
+        return !gateOk ? 32 : cachedHudH;
     }
 
-    @Override
-    protected void drawHud(DrawContext ctx, MinecraftClient mc, int x, int y) {
+    @Override protected void drawHud(DrawContext ctx, MinecraftClient mc, int x, int y) {
         int w = hudWidth(mc);
         int h = hudHeight(mc);
         if (w <= 0 || h <= 0) return;
 
-        // Clean borderless rounded card matching the polished JernClient style
         Gfx.roundRect(ctx, x, y, w, h, 6, Theme.alpha(Theme.BG_SECOND, 0.86f));
         Gfx.border(ctx, x, y, w, h, Theme.alpha(Theme.BORDER, 0.75f));
         Gfx.rect(ctx, x + 6, y, w - 12, 1, Theme.alpha(Theme.ELECTRIC, 0.8f));
 
-        // Header with total count badge on the right
         Gfx.text(ctx, "STORAGE ESP", x + 8, y + 6, Theme.ELECTRIC);
         List<HudCount> counts = countCache;
         int total = 0;
         for (HudCount hc : counts) total += hc.count;
-        if (gateOk && total > 0) {
-            Gfx.textRight(ctx, String.valueOf(total), x + w - 8, y + 6, Theme.alpha(0xFFB8C7D9, 0.85f));
-        }
+        if (gateOk && total > 0) Gfx.textRight(ctx, String.valueOf(total), x + w - 8, y + 6, Theme.alpha(0xFFB8C7D9, 0.85f));
 
         int ly = y + 19;
-        if (!gateOk) {
-            Gfx.text(ctx, Gate.MESSAGE, x + 8, ly, Theme.alpha(0xFFB8C7D9, 0.85f));
-            return;
-        }
+        if (!gateOk) { Gfx.text(ctx, Gate.MESSAGE, x + 8, ly, Theme.alpha(0xFFB8C7D9, 0.85f)); return; }
+        if (counts.isEmpty()) { Gfx.text(ctx, "No storage nearby", x + 8, ly, Theme.alpha(0xFFB8C7D9, 0.65f)); return; }
 
-        if (counts.isEmpty()) {
-            Gfx.text(ctx, "No storage nearby", x + 8, ly, Theme.alpha(0xFFB8C7D9, 0.65f));
-            return;
-        }
-
-        // Color-coded type counts
         for (HudCount hc : counts) {
             int dotCol = 0xFF000000 | hc.rgb;
             Gfx.roundRect(ctx, x + 8, ly + 2, 4, 4, 2, dotCol);
@@ -257,7 +271,6 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             ly += 11;
         }
 
-        // Nearest entries with subtle divider
         List<CachedSpot> entries = hudEntryCache;
         if (!entries.isEmpty()) {
             Gfx.rect(ctx, x + 8, ly + 2, w - 16, 1, Theme.alpha(Theme.BORDER, 0.65f));
