@@ -24,3 +24,15 @@ Fabric client mod for **Minecraft 1.21.11**. One edition, every implemented feat
 * `gui/Gfx.java`: all drawing calls (fill, text, texture).
 * `gui/ClickGuiScreen.java`: the 1.21.9+ input signatures (Click, KeyInput, CharInput).
 * `JernClient.java`: HUD registration (HudElementRegistry).
+
+## v4 additions
+* Settings card (right-click a module): switches, dropdowns, sliders, color pickers, key bind, Copy/Paste Config.
+* Freecam (default key U), Custom Crosshair, Low Health Warning, Storage ESP and Block Finder outlines/tracers.
+* Themed connecting screen and window/taskbar icon.
+* Base Finder, Storage ESP, Block Finder and their outlines/tracers run in singleplayer worlds only.
+
+## v5 additions (all gameplay modules are singleplayer-only)
+Movement: Sneak, Auto Walk, Auto Jump, Speed, Fly, Spider, Jesus, Air Stuck.
+Combat: Kill Aura (hostile mobs, never players), Auto Totem.
+Render: ESP, Item ESP, Tracers, Trajectories, Fullbright.
+Visuals: Custom Fov, Block Overlay, Target ESP, Color Grading, Jump Circles.

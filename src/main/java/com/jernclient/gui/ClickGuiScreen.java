@@ -141,7 +141,7 @@ public final class ClickGuiScreen extends Screen {
         fade.set(1f);
         fv = fade.get();
         Gfx.gradient(ctx, 0, 0, width, height,
-                Theme.alpha(Theme.BG_MAIN, 0.55f * fv), Theme.alpha(Theme.BG_SECOND, 0.84f * fv));
+                Theme.alpha(Theme.BG_MAIN, 0.34f * fv), Theme.alpha(Theme.BG_SECOND, 0.52f * fv));
 
         boolean blocked = popup != null;
         int hmx = blocked ? -1000 : mx, hmy = blocked ? -1000 : my;
@@ -178,7 +178,7 @@ public final class ClickGuiScreen extends Screen {
         int x = searchX(), y = 10;
         Gfx.roundRect(ctx, x - 1, y - 1, SEARCH_W + 2, SEARCH_H + 2, 5,
                 fa(searchFocused ? Theme.alpha(Theme.ELECTRIC, 0.85f) : Theme.alpha(Theme.BORDER, 0.9f)));
-        Gfx.roundRect(ctx, x, y, SEARCH_W, SEARCH_H, 4, fa(Theme.alpha(Theme.PANEL, 0.97f)));
+        Gfx.roundRect(ctx, x, y, SEARCH_W, SEARCH_H, 4, fa(Theme.alpha(Theme.PANEL, 0.84f)));
         int ty = y + (SEARCH_H - 8) / 2;
         if (query.isEmpty() && !searchFocused) {
             Gfx.text(ctx, "Search modules...", x + 8, ty, fa(Theme.MUTED));
@@ -237,8 +237,8 @@ public final class ClickGuiScreen extends Screen {
         float scroll = p.scroll.get();
 
         Gfx.roundRect(ctx, x + 1, y + 3, PW, total, 7, fa(0x59000000));
-        Gfx.roundRect(ctx, x - 1, y - 1, PW + 2, total + 2, 8, fa(Theme.alpha(Theme.BORDER, 0.75f)));
-        Gfx.roundRect(ctx, x, y, PW, total, 7, fa(Theme.alpha(Theme.PANEL, 0.97f)));
+        Gfx.roundRect(ctx, x - 1, y - 1, PW + 2, total + 2, 8, fa(Theme.alpha(Theme.BORDER, 0.58f)));
+        Gfx.roundRect(ctx, x, y, PW, total, 7, fa(Theme.alpha(Theme.PANEL, 0.84f)));
 
         // header
         Icons.draw(ctx, p.cat.icon, x + 8, y + 7, fa(Theme.ELECTRIC));
@@ -611,7 +611,7 @@ public final class ClickGuiScreen extends Screen {
     private void card(DrawContext ctx, int x, int y, int w, int h) {
         Gfx.roundRect(ctx, x + 1, y + 3, w, h, 9, 0x59000000);
         Gfx.roundRect(ctx, x - 1, y - 1, w + 2, h + 2, 10, Theme.alpha(Theme.ELECTRIC, 0.20f));
-        Gfx.roundRect(ctx, x, y, w, h, 9, Theme.alpha(Theme.PANEL, 0.97f));
+        Gfx.roundRect(ctx, x, y, w, h, 9, Theme.alpha(Theme.PANEL, 0.84f));
     }
 
     private void renderConfig(DrawContext ctx, int mx, int my) {

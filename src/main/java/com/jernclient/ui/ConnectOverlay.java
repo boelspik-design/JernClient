@@ -36,26 +36,30 @@ public final class ConnectOverlay {
         float t = Math.min(1f, (now - startedAt) / 350f);
         float ease = 1f - (1f - t) * (1f - t);
 
-        // backdrop
+        // Deep, restrained backdrop with moving ambient light columns.
         Gfx.gradient(ctx, 0, 0, w, h, Theme.BG_MAIN, Theme.BG_SECOND);
-        for (int i = 0; i < 6; i++) {
-            int x = (int) ((now / 40 + i * 97) % (w + 120)) - 60;
-            Gfx.rect(ctx, x, 0, 1, h, Theme.alpha(Theme.ELECTRIC, 0.035f));
+        for (int i = 0; i < 9; i++) {
+            int x = (int) ((now / 65 + i * 131) % (w + 160)) - 80;
+            Gfx.rect(ctx, x, 0, 1, h, Theme.alpha(Theme.ELECTRIC, 0.025f));
         }
 
         int cx = w / 2, cy = h / 2 - 26 + Math.round((1f - ease) * 12);
 
-        // logo with a rotating ring of dots
+        // Soft pulse behind the logo, plus a rotating orbit of particles.
+        float pulse = 0.5f + 0.5f * (float) Math.sin(now / 520.0);
+        Gfx.roundRect(ctx, cx - 39, cy - 59, 78, 78, 12,
+                Theme.alpha(Theme.ELECTRIC, (0.035f + pulse * 0.035f) * ease));
         Gfx.logo(ctx, cx - 32, cy - 52, 64);
         int r = 44;
         int dots = 14;
-        double phase = (now % 1600) / 1600.0;
+        double phase = (now % 1900) / 1900.0;
         for (int i = 0; i < dots; i++) {
             double ang = 2 * Math.PI * i / dots - Math.PI / 2;
-            double lead = ((phase * dots) - i + dots * 4) % dots;       // 0 = brightest dot
-            float a = (float) Math.max(0.12, 1.0 - lead / (dots * 0.65));
+            double lead = ((phase * dots) - i + dots * 4) % dots;
+            float a = (float) Math.max(0.10, 1.0 - lead / (dots * 0.72));
             int px = cx + (int) Math.round(Math.cos(ang) * r), py = cy - 20 + (int) Math.round(Math.sin(ang) * r);
-            Gfx.rect(ctx, px - 1, py - 1, 3, 3, Theme.alpha(Theme.ELECTRIC, a * ease));
+            int dot = lead < 1.2 ? 4 : 2;
+            Gfx.roundRect(ctx, px - dot / 2, py - dot / 2, dot, dot, 1, Theme.alpha(Theme.ELECTRIC, a * ease));
         }
 
         // title and address
@@ -68,11 +72,11 @@ public final class ConnectOverlay {
         // indeterminate bar
         int bw = 150, bx = cx - bw / 2, by = cy + 72;
         Gfx.roundRect(ctx, bx, by, bw, 4, 2, Theme.alpha(Theme.BORDER, 0.9f * ease));
-        double pos = (now % 1400) / 1400.0;
-        int segW = 48;
-        int sx = bx + (int) Math.round((bw + segW) * pos) - segW;
-        int x1 = Math.max(bx, sx), x2 = Math.min(bx + bw, sx + segW);
-        if (x2 > x1) Gfx.roundRect(ctx, x1, by, x2 - x1, 4, 2, Theme.alpha(Theme.ELECTRIC, ease));
+        double cycle = (now % 1800) / 1800.0;
+        double smooth = cycle < 0.5 ? cycle * 2.0 : (1.0 - cycle) * 2.0;
+        int segW = 54;
+        int sx = bx + (int) Math.round((bw - segW) * smooth);
+        Gfx.roundRect(ctx, sx, by, segW, 4, 2, Theme.alpha(Theme.ELECTRIC, ease));
 
         Gfx.textCentered(ctx, "JERNCLIENT PREMIUM", cx, h - 16, Theme.alpha(Theme.MUTED, 0.8f * ease));
 
