@@ -84,9 +84,9 @@ public final class FreecamModule extends Module implements HudOverlay {
         if (down) my -= 1;
         double len = Math.sqrt(mx * mx + my * my + mz * mz);
         double step = 0.6 * speed.get();
-        cam.prevX = cam.getX();
-        cam.prevY = cam.getY();
-        cam.prevZ = cam.getZ();
+    cam.lastX = cam.getX();
+cam.lastY = cam.getY();
+cam.lastZ = cam.getZ();
         if (len > 1e-6) {
             cam.setPosition(cam.getX() + mx / len * step, cam.getY() + my / len * step, cam.getZ() + mz / len * step);
         }
@@ -98,7 +98,7 @@ public final class FreecamModule extends Module implements HudOverlay {
         if (cam == null || mc.player == null) return;
         cam.setYaw(mc.player.getYaw());
         cam.setPitch(mc.player.getPitch());
-        cam.prevYaw = cam.getYaw();
-        cam.prevPitch = cam.getPitch();
+       cam.lastYaw = cam.getYaw();
+cam.lastPitch = cam.getPitch();
     }
 }
