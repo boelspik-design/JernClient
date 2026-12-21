@@ -31,11 +31,11 @@ public final class CrosshairModule extends Module {
     }
 
     /** White six-pointed star made from two rotating equilateral triangle outlines. */
-    private void drawSpinningStar(DrawContext c, int cx, int cy, int radius, int thickness) {
+    private void drawSpinningStar(DrawContext c, int cx, int cy, int radius, int thickness, int w, int h) {
         double time = System.nanoTime() / 1_000_000_000.0;
         double rotation = time * 0.9; // smooth, steady rotation
         int white = 0xFFFFFFFF;
-        int glow = 0x55FFFFFF;
+        int glow = 0x2EFFFFFF; // softer outer glow for a cleaner look
         for (int layer = 0; layer < 2; layer++) {
             double offset = rotation + layer * Math.PI;
             double[][] points = new double[3][2];
@@ -46,19 +46,18 @@ public final class CrosshairModule extends Module {
             }
             for (int i = 0; i < 3; i++) {
                 int next = (i + 1) % 3;
-                Gfx.line(c, points[i][0], points[i][1], points[next][0], points[next][1], glow, thickness + 2,
-                        mcWidth(c), mcHeight(c));
-                Gfx.line(c, points[i][0], points[i][1], points[next][0], points[next][1], white, thickness,
-                        mcWidth(c), mcHeight(c));
+                if (outline.get()) {
+                    Gfx.line(c, points[i][0], points[i][1], points[next][0], points[next][1], glow, thickness + 2, w, h);
+                }
+                Gfx.line(c, points[i][0], points[i][1], points[next][0], points[next][1], white, thickness, w, h);
             }
         }
     }
 
-    private int mcWidth(DrawContext c) { return MinecraftClient.getInstance().getWindow().getScaledWidth(); }
-    private int mcHeight(DrawContext c) { return MinecraftClient.getInstance().getWindow().getScaledHeight(); }
-
     public void draw(DrawContext c, MinecraftClient mc) {
-        int cx = mc.getWindow().getScaledWidth() / 2, cy = mc.getWindow().getScaledHeight() / 2;
+        int w = mc.getWindow().getScaledWidth();
+        int h = mc.getWindow().getScaledHeight();
+        int cx = w / 2, cy = h / 2;
         int a = Math.round(opacity.intValue() * 2.55f);
         int col = color.argb(a);
         int outCol = (a * 3 / 4) << 24;
@@ -66,7 +65,7 @@ public final class CrosshairModule extends Module {
         int ht = t / 2;
 
         if (style.is("Star")) {
-            drawSpinningStar(c, cx, cy, s + g + 5, t);
+            drawSpinningStar(c, cx, cy, s + g + 5, t, w, h);
             return;
         }
 
@@ -77,16 +76,19 @@ public final class CrosshairModule extends Module {
             }
             case "Circle" -> {
                 int r = s + g;
-                int pts = Math.max(16, r * 6);
-                for (int i = 0; i < pts; i++) {
-                    double ang = 2 * Math.PI * i / pts;
-                    int px = cx + (int) Math.round(Math.cos(ang) * r), py = cy + (int) Math.round(Math.sin(ang) * r);
-                    if (outline.get()) c.fill(px - 1, py - 1, px + t + 1, py + t + 1, outCol);
-                }
-                for (int i = 0; i < pts; i++) {
-                    double ang = 2 * Math.PI * i / pts;
-                    int px = cx + (int) Math.round(Math.cos(ang) * r), py = cy + (int) Math.round(Math.sin(ang) * r);
-                    c.fill(px, py, px + t, py + t, col);
+                int segs = Math.max(20, r * 3);
+                double prevX = cx + r;
+                double prevY = cy;
+                for (int i = 1; i <= segs; i++) {
+                    double ang = (2.0 * Math.PI * i) / segs;
+                    double nx = cx + Math.cos(ang) * r;
+                    double ny = cy + Math.sin(ang) * r;
+                    if (outline.get()) {
+                        Gfx.line(c, prevX, prevY, nx, ny, outCol, t + 2, w, h);
+                    }
+                    Gfx.line(c, prevX, prevY, nx, ny, col, t, w, h);
+                    prevX = nx;
+                    prevY = ny;
                 }
             }
             case "Square" -> {
