@@ -19,10 +19,10 @@ import java.util.concurrent.TimeUnit;
 
 /** Shows the currently playing song from Spotify, YouTube Music, or other media apps. */
 public final class MusicHudModule extends Module implements HudOverlay {
-    private final NumberSetting posX = add(new NumberSetting("X", 8, 0, 1000, 2));
-    private final NumberSetting posY = add(new NumberSetting("Y", 8, 0, 600, 2));
-    private final NumberSetting width = add(new NumberSetting("Width", 210, 150, 300, 5));
-    private final BoolSetting showLyrics = add(new BoolSetting("Show lyrics area", true));
+    private final NumberSetting posX = add(new NumberSetting("X", 10, 0, 1000, 2));
+    private final NumberSetting posY = add(new NumberSetting("Y", 10, 0, 600, 2));
+    private final NumberSetting width = add(new NumberSetting("Width", 220, 170, 320, 5));
+    private final BoolSetting showLyrics = add(new BoolSetting("Show lyrics area", false));
     private final BoolSetting hideWhenPaused = add(new BoolSetting("Hide when idle", false));
 
     private static volatile String trackTitle = "Nothing playing";
@@ -135,44 +135,43 @@ public final class MusicHudModule extends Module implements HudOverlay {
         int x = posX.intValue();
         int y = posY.intValue();
         int w = width.intValue();
+        int pad = 12;
         boolean lyrics = showLyrics.get();
-        int h = lyrics ? 94 : 58;
+        int h = lyrics ? 116 : 72;
 
-        // Main rounded card using JernClient's exact theme colors
-        Gfx.roundRect(ctx, x, y, w, h, 6, Theme.alpha(Theme.BG_SECOND, 0.85f));
-        Gfx.border(ctx, x, y, w, h, Theme.alpha(Theme.BORDER, 0.9f));
-        Gfx.rect(ctx, x + 6, y, w - 12, 1, Theme.alpha(Theme.ELECTRIC, 0.75f));
+        // Clean borderless translucent rounded card (keeps JernClient's exact BG color)
+        Gfx.roundRect(ctx, x, y, w, h, 8, Theme.alpha(Theme.BG_SECOND, 0.88f));
 
-        // 1. Top row: Rounded icon box + Title/Artist + 4-bar equalizer
-        int iconSize = 28;
-        int ix = x + 8;
-        int iy = y + 8;
-        Gfx.roundRect(ctx, ix, iy, iconSize, iconSize, 5, Theme.alpha(Theme.ELECTRIC, 0.16f));
-        Gfx.border(ctx, ix, iy, iconSize, iconSize, Theme.alpha(Theme.ELECTRIC, 0.55f));
-        Gfx.textCentered(ctx, isPlaying ? "♪" : "II", ix + iconSize / 2, iy + 10, Theme.ELECTRIC);
+        // 1. Top row: Rounded icon/album square + Title/Artist + Equalizer
+        int iconSize = 32;
+        int ix = x + pad;
+        int iy = y + pad;
+        Gfx.roundRect(ctx, ix, iy, iconSize, iconSize, 6, Theme.alpha(Theme.ELECTRIC, 0.14f));
+        Gfx.textCentered(ctx, isPlaying ? "♪" : "II", ix + iconSize / 2, iy + 12, Theme.ELECTRIC);
 
-        // 4-bar animated equalizer on the far right
-        int eqX = x + w - 22;
-        int eqBaseY = iy + 19;
-        double t = System.nanoTime() / 180_000_000.0;
-        for (int i = 0; i < 4; i++) {
+        // 5-bar clean animated equalizer on the right
+        int eqW = 5 * 3 + 4 * 1;
+        int eqX = x + w - pad - eqW;
+        int eqCenterY = iy + iconSize / 2;
+        double t = System.nanoTime() / 160_000_000.0;
+        for (int i = 0; i < 5; i++) {
             int barH = isPlaying
-                    ? 3 + (int) Math.round((Math.sin(t + i * 1.4) * 0.5 + 0.5) * 9)
-                    : 3;
+                    ? 4 + (int) Math.round((Math.sin(t + i * 1.15) * 0.5 + 0.5) * 8)
+                    : 4;
             int bx = eqX + i * 4;
-            Gfx.rect(ctx, bx, eqBaseY - barH, 2, barH, Theme.ELECTRIC);
+            Gfx.roundRect(ctx, bx, eqCenterY - barH / 2, 2, barH, 1, Theme.ELECTRIC);
         }
 
-        // Song title & artist (uppercase to match the screenshot look)
-        int textX = ix + iconSize + 8;
-        int maxTextW = (eqX - textX) - 6;
-        String title = trimToWidth(trackTitle.toUpperCase(), Math.max(20, maxTextW));
-        String artist = trimToWidth(trackArtist.toUpperCase(), Math.max(20, maxTextW));
+        // Bold-style uppercase title & soft artist
+        int textX = ix + iconSize + 10;
+        int maxTextW = Math.max(20, (eqX - textX) - 8);
+        String title = trimToWidth(trackTitle.toUpperCase(), maxTextW);
+        String artist = trimToWidth(trackArtist.toUpperCase(), maxTextW);
 
-        Gfx.text(ctx, title, textX, iy + 4, 0xFFFFFFFF);
-        Gfx.text(ctx, artist, textX, iy + 15, Theme.alpha(0xFFB8C7D9, 0.85f));
+        Gfx.text(ctx, title, textX, iy + 7, 0xFFFFFFFF);
+        Gfx.text(ctx, artist, textX, iy + 18, Theme.alpha(0xFFB8C7D9, 0.72f));
 
-        // 2. Middle row: Elapsed time — Progress bar — Total duration
+        // 2. Middle row: Elapsed time — thin progress bar — Total duration
         long livePos = positionSec;
         if (isPlaying && lastPollMs > 0) {
             livePos += (System.currentTimeMillis() - lastPollMs) / 1000L;
@@ -181,30 +180,30 @@ public final class MusicHudModule extends Module implements HudOverlay {
 
         String posStr = formatTime(livePos);
         String durStr = durationSec > 0 ? formatTime(durationSec) : "--:--";
-        int timeY = y + 44;
+        int timeY = iy + iconSize + 10;
 
-        Gfx.text(ctx, posStr, x + 8, timeY, Theme.alpha(0xFFB8C7D9, 0.9f));
-        Gfx.textRight(ctx, durStr, x + w - 8, timeY, Theme.alpha(0xFFB8C7D9, 0.9f));
+        Gfx.text(ctx, posStr, x + pad, timeY, Theme.alpha(0xFFB8C7D9, 0.85f));
+        Gfx.textRight(ctx, durStr, x + w - pad, timeY, Theme.alpha(0xFFB8C7D9, 0.85f));
 
-        int barX = x + 8 + Gfx.width(posStr) + 6;
-        int barRight = x + w - 8 - Gfx.width(durStr) - 6;
+        int barX = x + pad + Gfx.width(posStr) + 8;
+        int barRight = x + w - pad - Gfx.width(durStr) - 8;
         int barW = Math.max(20, barRight - barX);
         int barY = timeY + 3;
 
-        Gfx.rect(ctx, barX, barY, barW, 2, Theme.alpha(Theme.BORDER, 0.7f));
+        Gfx.roundRect(ctx, barX, barY, barW, 2, 1, Theme.alpha(0xFFFFFFFF, 0.16f));
         float progress = durationSec > 0 ? (float) livePos / durationSec : 0f;
-        int fillW = Math.max(progress > 0 ? 2 : 0, Math.round(barW * progress));
+        int fillW = Math.max(progress > 0 ? 3 : 0, Math.round(barW * progress));
         if (fillW > 0) {
-            Gfx.rect(ctx, barX, barY, fillW, 2, Theme.ELECTRIC);
+            Gfx.roundRect(ctx, barX, barY, fillW, 2, 1, Theme.ELECTRIC);
         }
 
-        // 3. Bottom row: 3-line lyrics area (optional toggle)
+        // 3. Optional bottom 3-line lyrics section with clean spacing
         if (lyrics) {
-            int ly = y + 58;
-            int maxLyricW = w - 16;
-            Gfx.text(ctx, trimToWidth("LYRICS UNAVAILABLE", maxLyricW), x + 8, ly, Theme.alpha(0xFF9FB0C4, 0.45f));
-            Gfx.text(ctx, trimToWidth(isPlaying ? "NOW PLAYING: " + trackTitle.toUpperCase() : "PAUSED", maxLyricW), x + 8, ly + 11, 0xFFFFFFFF);
-            Gfx.text(ctx, trimToWidth(trackArtist.toUpperCase(), maxLyricW), x + 8, ly + 22, Theme.alpha(0xFF9FB0C4, 0.45f));
+            int ly = timeY + 19;
+            int maxLyricW = w - pad * 2;
+            Gfx.text(ctx, trimToWidth("LYRICS UNAVAILABLE", maxLyricW), x + pad, ly, Theme.alpha(0xFFB8C7D9, 0.35f));
+            Gfx.text(ctx, trimToWidth(isPlaying ? trackTitle.toUpperCase() : "PAUSED", maxLyricW), x + pad, ly + 13, 0xFFFFFFFF);
+            Gfx.text(ctx, trimToWidth(trackArtist.toUpperCase(), maxLyricW), x + pad, ly + 26, Theme.alpha(0xFFB8C7D9, 0.35f));
         }
     }
 }
