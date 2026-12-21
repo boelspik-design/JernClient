@@ -57,6 +57,7 @@ public final class ModuleManager {
         register(new AirStuckModule());
         // Client
         register(new NotificationsModule());
+        register(new SusChunkFinderModule());
     }
 
     private static void register(Module m) { MODULES.add(m); }
