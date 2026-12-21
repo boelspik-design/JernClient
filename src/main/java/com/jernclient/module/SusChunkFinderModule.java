@@ -15,9 +15,8 @@ import java.util.HashMap;
 import java.util.Map;
 
 public class SusChunkFinderModule extends Module {
-    public final NumberSetting minScore = new NumberSetting("Min Score", 15, 5, 100, 1);
-    public final NumberSetting maxRange = new NumberSetting("Range (chunks)", 8, 2, 16, 1);
-
+public final NumberSetting minScore = add(new NumberSetting("Min Score", 15, 5, 100, 1));
+public final NumberSetting maxRange = add(new NumberSetting("Range (chunks)", 8, 2, 16, 1));
     private final Map<ChunkPos, Integer> susChunks = new HashMap<>();
     private int tickCounter = 0;
 
