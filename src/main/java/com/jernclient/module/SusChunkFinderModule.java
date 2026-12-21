@@ -7,7 +7,6 @@ import com.jernclient.setting.NumberSetting;
 import net.minecraft.block.Block;
 import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.gui.DrawContext;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
 import net.minecraft.world.chunk.WorldChunk;
@@ -15,14 +14,6 @@ import net.minecraft.world.chunk.WorldChunk;
 import java.util.HashMap;
 import java.util.Map;
 
-/**
- * SusChunkFinderModule
- * Scans loaded chunks around the player and scores them based on
- * indicators of player activity (storage, utilities, light sources).
- *
- * NOTE: Register this module in ModuleManager.java:
- *   register(new SusChunkFinderModule());
- */
 public class SusChunkFinderModule extends Module {
     public final NumberSetting minScore = new NumberSetting("Min Score", 15, 5, 100, 1);
     public final NumberSetting maxRange = new NumberSetting("Range (chunks)", 8, 2, 16, 1);
@@ -31,9 +22,7 @@ public class SusChunkFinderModule extends Module {
     private int tickCounter = 0;
 
     public SusChunkFinderModule() {
-        super("Sus Chunk Finder", "Highlights chunks that may contain hidden bases", Category.BASE_FINDING);
-        addSetting(minScore);
-        addSetting(maxRange);
+        super("Sus Chunk Finder", "Highlights chunks that may contain hidden bases", Category.BASE_FINDING, false);
     }
 
     @Override
@@ -49,8 +38,8 @@ public class SusChunkFinderModule extends Module {
         tickCounter = 0;
 
         ChunkPos playerChunk = mc.player.getChunkPos();
-        int range = (int) maxRange.get();
-        int threshold = (int) minScore.get();
+        int range = maxRange.get().intValue();
+        int threshold = minScore.get().intValue();
 
         // Remove chunks outside range
         susChunks.entrySet().removeIf(entry ->
