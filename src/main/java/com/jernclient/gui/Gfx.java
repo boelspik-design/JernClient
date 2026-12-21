@@ -6,8 +6,7 @@ import net.minecraft.client.gui.DrawContext;
 import net.minecraft.util.Identifier;
 
 /**
- * Thin drawing layer. Every Minecraft-version-specific rendering call lives here,
- * so a future Minecraft update only needs fixes in this one file.
+ * Thin drawing layer with anti-aliased lines and rounded rectangles.
  */
 public final class Gfx {
     private static final Identifier LOGO_256 = Identifier.of("jernclient", "textures/gui/logo_256.png");
@@ -58,17 +57,41 @@ public final class Gfx {
         text(c, s, cx - width(s) / 2, y, color);
     }
 
+    /** Helper to multiply a color's existing alpha by a 0..1 coverage value. */
+    private static int withAlpha(int color, double coverage) {
+        int a = (color >>> 24) & 0xFF;
+        int na = (int) Math.round(a * Math.max(0.0, Math.min(1.0, coverage)));
+        return (na << 24) | (color & 0x00FFFFFF);
+    }
 
-    /** Filled rounded rectangle (corner radius in GUI pixels). */
+    /** Filled rounded rectangle with anti-aliased corners. */
     public static void roundRect(DrawContext c, int x, int y, int w, int h, int r, int color) {
         r = Math.max(0, Math.min(r, Math.min(w, h) / 2));
         if (r == 0) { rect(c, x, y, w, h, color); return; }
         rect(c, x, y + r, w, h - 2 * r, color);
         for (int i = 0; i < r; i++) {
             double dy = r - i - 0.5;
-            int inset = r - (int) Math.round(Math.sqrt(r * r - dy * dy));
-            rect(c, x + inset, y + i, w - 2 * inset, 1, color);
-            rect(c, x + inset, y + h - 1 - i, w - 2 * inset, 1, color);
+            double dx = Math.sqrt(Math.max(0.0, r * r - dy * dy));
+            double exactInset = r - dx;
+            int innerInset = (int) Math.ceil(exactInset);
+            double edgeAlpha = innerInset - exactInset;
+
+            // Solid inner span
+            int innerW = w - 2 * innerInset;
+            if (innerW > 0) {
+                rect(c, x + innerInset, y + i, innerW, 1, color);
+                rect(c, x + innerInset, y + h - 1 - i, innerW, 1, color);
+            }
+            // Anti-aliased edge pixels
+            if (edgeAlpha > 0.02 && innerInset > 0) {
+                int ec = withAlpha(color, edgeAlpha);
+                int left = x + innerInset - 1;
+                int right = x + w - innerInset;
+                c.fill(left, y + i, left + 1, y + i + 1, ec);
+                c.fill(right, y + i, right + 1, y + i + 1, ec);
+                c.fill(left, y + h - 1 - i, left + 1, y + h - i, ec);
+                c.fill(right, y + h - 1 - i, right + 1, y + h - i, ec);
+            }
         }
     }
 
@@ -81,7 +104,6 @@ public final class Gfx {
         }
     }
 
-
     /** Thin chevron pointing right (collapsed) or left (back button). */
     public static void chevronSide(DrawContext c, int cx, int cy, boolean right, int color) {
         for (int i = 0; i < 4; i++) {
@@ -92,8 +114,8 @@ public final class Gfx {
     }
 
     /**
-     * Anti-aliasing-free line drawn as one filled run per row/column, so long lines cost
-     * only as many fills as their shorter side. Clipped to the screen first.
+     * Smooth anti-aliased line (Xiaolin Wu algorithm) with screen clipping.
+     * Replaces stair-stepped fill runs so ESP boxes, tracers, and crosshairs look crisp.
      */
     public static void line(DrawContext c, double x0, double y0, double x1, double y1, int color, int t, int w, int h) {
         double dx = x1 - x0, dy = y1 - y0;
@@ -114,38 +136,54 @@ public final class Gfx {
                 }
             }
         }
-        double ax = x0 + t0 * dx, ay = y0 + t0 * dy, bx = x0 + t1 * dx, by = y0 + t1 * dy;
-        double adx = Math.abs(bx - ax), ady = Math.abs(by - ay);
+        double ax = x0 + t0 * dx, ay = y0 + t0 * dy;
+        double bx = x0 + t1 * dx, by = y0 + t1 * dy;
         int th = Math.max(1, t);
-        if (adx >= ady) {
-            int ys = (int) Math.floor(Math.min(ay, by)), ye = (int) Math.floor(Math.max(ay, by));
-            for (int y = ys; y <= ye; y++) {
-                double xa, xb;
-                if (ady < 1e-6) {
-                    xa = Math.min(ax, bx);
-                    xb = Math.max(ax, bx);
-                } else {
-                    double ta = Math.max(0, Math.min(1, (y - ay) / (by - ay)));
-                    double tb = Math.max(0, Math.min(1, (y + 1 - ay) / (by - ay)));
-                    xa = ax + ta * (bx - ax);
-                    xb = ax + tb * (bx - ax);
-                    if (xa > xb) { double tmp = xa; xa = xb; xb = tmp; }
-                }
-                int x1i = (int) Math.floor(xa), x2i = Math.max(x1i + 1, (int) Math.ceil(xb));
-                c.fill(x1i, y, x2i, y + th, color);
+
+        boolean steep = Math.abs(by - ay) > Math.abs(bx - ax);
+        if (steep) {
+            double tmp;
+            tmp = ax; ax = ay; ay = tmp;
+            tmp = bx; bx = by; by = tmp;
+        }
+        if (ax > bx) {
+            double tmp;
+            tmp = ax; ax = bx; bx = tmp;
+            tmp = ay; ay = by; by = tmp;
+        }
+
+        double ldx = bx - ax;
+        double ldy = by - ay;
+        double gradient = ldx < 1e-6 ? 1.0 : ldy / ldx;
+
+        // Fast path for perfectly horizontal/vertical lines
+        if (Math.abs(ldy) < 1e-6) {
+            int start = (int) Math.floor(ax);
+            int end = (int) Math.ceil(bx);
+            int pos = (int) Math.floor(ay);
+            if (steep) c.fill(pos, start, pos + th, end, color);
+            else c.fill(start, pos, end, pos + th, color);
+            return;
+        }
+
+        double y = ay;
+        int xStart = (int) Math.floor(ax);
+        int xEnd = (int) Math.floor(bx);
+
+        for (int x = xStart; x <= xEnd; x++) {
+            int iy = (int) Math.floor(y);
+            double f = y - iy;
+            int c1 = withAlpha(color, 1.0 - f);
+            int c2 = withAlpha(color, f);
+
+            if (steep) {
+                if ((c1 >>> 24) > 2) c.fill(iy, x, iy + th, x + 1, c1);
+                if ((c2 >>> 24) > 2) c.fill(iy + 1, x, iy + 1 + th, x + 1, c2);
+            } else {
+                if ((c1 >>> 24) > 2) c.fill(x, iy, x + 1, iy + th, c1);
+                if ((c2 >>> 24) > 2) c.fill(x, iy + 1, x + 1, iy + 1 + th, c2);
             }
-        } else {
-            int xs = (int) Math.floor(Math.min(ax, bx)), xe = (int) Math.floor(Math.max(ax, bx));
-            for (int x = xs; x <= xe; x++) {
-                double ya, yb;
-                double ta = Math.max(0, Math.min(1, (x - ax) / (bx - ax)));
-                double tb = Math.max(0, Math.min(1, (x + 1 - ax) / (bx - ax)));
-                ya = ay + ta * (by - ay);
-                yb = ay + tb * (by - ay);
-                if (ya > yb) { double tmp = ya; ya = yb; yb = tmp; }
-                int y1i = (int) Math.floor(ya), y2i = Math.max(y1i + 1, (int) Math.ceil(yb));
-                c.fill(x, y1i, x + th, y2i, color);
-            }
+            y += gradient;
         }
     }
 
@@ -170,7 +208,7 @@ public final class Gfx {
 
     /** Standard translucent HUD box. */
     public static void hudBox(DrawContext c, int x, int y, int w, int h) {
-        rect(c, x, y, w, h, Theme.alpha(Theme.BG_SECOND, 0.78f));
+        roundRect(c, x, y, w, h, 3, Theme.alpha(Theme.BG_SECOND, 0.78f));
         border(c, x, y, w, h, Theme.alpha(Theme.BORDER, 0.9f));
         rect(c, x + 1, y, w - 2, 1, Theme.alpha(Theme.ELECTRIC, 0.7f));
     }
