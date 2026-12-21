@@ -220,3 +220,55 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
     @Override
     protected void drawHud(DrawContext ctx, MinecraftClient mc, int x, int y) {
         int w = hudWidth(mc);
+        int h = hudHeight(mc);
+        if (w <= 0 || h <= 0) return;
+
+        // Clean borderless rounded card matching the polished JernClient style
+        Gfx.roundRect(ctx, x, y, w, h, 6, Theme.alpha(Theme.BG_SECOND, 0.86f));
+        Gfx.border(ctx, x, y, w, h, Theme.alpha(Theme.BORDER, 0.75f));
+        Gfx.rect(ctx, x + 6, y, w - 12, 1, Theme.alpha(Theme.ELECTRIC, 0.8f));
+
+        // Header with total count badge on the right
+        Gfx.text(ctx, "STORAGE ESP", x + 8, y + 6, Theme.ELECTRIC);
+        List<HudCount> counts = countCache;
+        int total = 0;
+        for (HudCount hc : counts) total += hc.count;
+        if (gateOk && total > 0) {
+            Gfx.textRight(ctx, String.valueOf(total), x + w - 8, y + 6, Theme.alpha(0xFFB8C7D9, 0.85f));
+        }
+
+        int ly = y + 19;
+        if (!gateOk) {
+            Gfx.text(ctx, Gate.MESSAGE, x + 8, ly, Theme.alpha(0xFFB8C7D9, 0.85f));
+            return;
+        }
+
+        if (counts.isEmpty()) {
+            Gfx.text(ctx, "No storage nearby", x + 8, ly, Theme.alpha(0xFFB8C7D9, 0.65f));
+            return;
+        }
+
+        // Color-coded type counts
+        for (HudCount hc : counts) {
+            int dotCol = 0xFF000000 | hc.rgb;
+            Gfx.roundRect(ctx, x + 8, ly + 2, 4, 4, 2, dotCol);
+            Gfx.text(ctx, hc.label, x + 16, ly, Theme.WHITE);
+            Gfx.textRight(ctx, String.valueOf(hc.count), x + w - 8, ly, dotCol);
+            ly += 11;
+        }
+
+        // Nearest entries with subtle divider
+        List<CachedSpot> entries = hudEntryCache;
+        if (!entries.isEmpty()) {
+            Gfx.rect(ctx, x + 8, ly + 2, w - 16, 1, Theme.alpha(Theme.BORDER, 0.65f));
+            ly += 7;
+            for (CachedSpot cs : entries) {
+                int dotCol = 0xFF000000 | cs.rgb;
+                Gfx.roundRect(ctx, x + 8, ly + 2, 3, 3, 1, dotCol);
+                Gfx.text(ctx, cs.shortLabel + "  " + cs.dir, x + 14, ly, Theme.alpha(0xFFFFFFFF, 0.92f));
+                Gfx.textRight(ctx, cs.coords, x + w - 8, ly, Theme.alpha(0xFFB8C7D9, 0.65f));
+                ly += 11;
+            }
+        }
+    }
+}
