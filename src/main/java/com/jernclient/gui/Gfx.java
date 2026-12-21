@@ -121,4 +121,92 @@ public final class Gfx {
         double dx = x1 - x0, dy = y1 - y0;
         double t0 = 0, t1 = 1;
         double[] p = {-dx, dx, -dy, dy};
-        double[] q = {x0,
+        double[] q = {x0, w - x0, y0, h - y0};
+        for (int i = 0; i < 4; i++) {
+            if (p[i] == 0) {
+                if (q[i] < 0) return;
+            } else {
+                double r = q[i] / p[i];
+                if (p[i] < 0) {
+                    if (r > t1) return;
+                    if (r > t0) t0 = r;
+                } else {
+                    if (r < t0) return;
+                    if (r < t1) t1 = r;
+                }
+            }
+        }
+        double ax = x0 + t0 * dx, ay = y0 + t0 * dy;
+        double bx = x0 + t1 * dx, by = y0 + t1 * dy;
+        double adx = Math.abs(bx - ax), ady = Math.abs(by - ay);
+        int th = Math.max(1, t);
+        int edgeColor = withAlpha(color, 0.35);
+
+        if (adx >= ady) {
+            int ys = (int) Math.floor(Math.min(ay, by));
+            int ye = (int) Math.floor(Math.max(ay, by));
+            for (int y = ys; y <= ye; y++) {
+                double xa, xb;
+                if (ady < 1e-6) {
+                    xa = Math.min(ax, bx);
+                    xb = Math.max(ax, bx);
+                } else {
+                    double ta = Math.max(0, Math.min(1, (y - ay) / (by - ay)));
+                    double tb = Math.max(0, Math.min(1, (y + 1 - ay) / (by - ay)));
+                    xa = ax + ta * (bx - ax);
+                    xb = ax + tb * (bx - ax);
+                    if (xa > xb) { double tmp = xa; xa = xb; xb = tmp; }
+                }
+                int x1i = (int) Math.floor(xa);
+                int x2i = Math.max(x1i + 1, (int) Math.ceil(xb));
+                c.fill(x1i, y, x2i, y + th, color);
+                // Soften just the outer edges of the run
+                c.fill(x1i, y - 1, x2i, y, edgeColor);
+                c.fill(x1i, y + th, x2i, y + th + 1, edgeColor);
+            }
+        } else {
+            int xs = (int) Math.floor(Math.min(ax, bx));
+            int xe = (int) Math.floor(Math.max(ax, bx));
+            for (int x = xs; x <= xe; x++) {
+                double ya, yb;
+                double ta = Math.max(0, Math.min(1, (x - ax) / (bx - ax)));
+                double tb = Math.max(0, Math.min(1, (x + 1 - ax) / (bx - ax)));
+                ya = ay + ta * (by - ay);
+                yb = ay + tb * (by - ay);
+                if (ya > yb) { double tmp = ya; ya = yb; yb = tmp; }
+                int y1i = (int) Math.floor(ya);
+                int y2i = Math.max(y1i + 1, (int) Math.ceil(yb));
+                c.fill(x, y1i, x + th, y2i, color);
+                // Soften just the outer edges of the run
+                c.fill(x - 1, y1i, x, y2i, edgeColor);
+                c.fill(x + th, y1i, x + th + 1, y2i, edgeColor);
+            }
+        }
+    }
+
+    /** Small solid triangle used for collapse arrows. */
+    public static void triangle(DrawContext c, int cx, int cy, boolean down, int color) {
+        for (int i = 0; i < 4; i++) {
+            int row = down ? cy - 2 + i : cy + 1 - i;
+            rect(c, cx - 3 + i, row, 7 - 2 * i, 1, color);
+        }
+    }
+
+    /** Draws the official logo. Uses pre-scaled textures for crisp small sizes. */
+    public static void logo(DrawContext c, int x, int y, int size) {
+        Identifier tex;
+        int texSize;
+        if (size <= 16) { tex = LOGO_16; texSize = 16; }
+        else if (size <= 32) { tex = LOGO_32; texSize = 32; }
+        else if (size <= 64) { tex = LOGO_64; texSize = 64; }
+        else { tex = LOGO_256; texSize = 256; }
+        c.drawTexture(RenderPipelines.GUI_TEXTURED, tex, x, y, 0f, 0f, size, size, texSize, texSize, texSize, texSize);
+    }
+
+    /** Standard translucent HUD box. */
+    public static void hudBox(DrawContext c, int x, int y, int w, int h) {
+        roundRect(c, x, y, w, h, 3, Theme.alpha(Theme.BG_SECOND, 0.78f));
+        border(c, x, y, w, h, Theme.alpha(Theme.BORDER, 0.9f));
+        rect(c, x + 1, y, w - 2, 1, Theme.alpha(Theme.ELECTRIC, 0.7f));
+    }
+}
