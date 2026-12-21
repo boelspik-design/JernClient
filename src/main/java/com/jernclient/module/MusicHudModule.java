@@ -91,4 +91,283 @@ public final class MusicHudModule extends Module implements HudOverlay {
             String coverPath = COVER_FILE.getAbsolutePath().replace("'", "''");
             String ps = "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
                     + "$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; "
-                    + "Function Await($WinRtTask,$ResultType) { $netTask =$asTask.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask));$netTask.Wait(-1)
+                    + "Function Await($WinRtTask, $ResultType) { $netTask = $asTask.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask)); $netTask.Wait(-1) | Out-Null; $netTask.Result }; "
+                    + "$mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]); "
+                    + "$s = $mgr.GetCurrentSession(); "
+                    + "if ($s) { "
+                    + "  $p = Await ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties]); "
+                    + "  $st = $s.GetPlaybackInfo().PlaybackStatus; "
+                    + "  $tl = $s.GetTimelineProperties(); "
+                    + "  $pos = [int][Math]::Floor($tl.Position.TotalSeconds); "
+                    + "  $end = [int][Math]::Floor($tl.EndTime.TotalSeconds); "
+                    + "  $hasImg = 0; "
+                    + "  if ($p.Thumbnail) { "
+                    + "    try { "
+                    + "      $stream = Await ($p.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType]); "
+                    + "      $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream); "
+                    + "      $fs = [System.IO.File]::Open('" + coverPath + "', [System.IO.FileMode]::Create); "
+                    + "      $netStream.CopyTo($fs); $fs.Close(); $netStream.Close(); "
+                    + "      $hasImg = 1; "
+                    + "    } catch {} "
+                    + "  } "
+                    + "  Write-Output ($st.ToString() + '|||' + $p.Title + '|||' + $p.Artist + '|||' + $pos + '|||' + $end + '|||' + $hasImg) "
+                    + "}";
+
+            ProcessBuilder pb = new ProcessBuilder("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps);
+            pb.redirectErrorStream(true);
+            Process proc = pb.start();
+
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.contains("|||")) {
+                        String[] parts = line.split("\\|\\|\\|", 6);
+                        String status = parts[0].trim();
+                        String title = parts.length > 1 ? parts[1].trim() : "";
+                        String artist = parts.length > 2 ? parts[2].trim() : "";
+                        long pos = parseLongSafe(parts.length > 3 ? parts[3].trim() : "0");
+                        long dur = parseLongSafe(parts.length > 4 ? parts[4].trim() : "0");
+                        boolean imgOk = parts.length > 5 && "1".equals(parts[5].trim());
+
+                        isPlaying = "Playing".equalsIgnoreCase(status);
+                        String newTitle = title.isEmpty() ? "Unknown track" : title;
+                        String newArtist = artist.isEmpty() ? "Unknown artist" : artist;
+                        positionSec = Math.max(0, pos);
+                        durationSec = Math.max(0, dur);
+                        lastPollMs = System.currentTimeMillis();
+
+                        String key = newTitle + "|" + newArtist;
+                        if (!key.equals(lastTrackKey)) {
+                            lastTrackKey = key;
+                            trackTitle = newTitle;
+                            trackArtist = newArtist;
+                            syncedLyrics = new ArrayList<>();
+                            lastLyricIdx = -1;
+                            if (imgOk && COVER_FILE.exists()) {
+                                coverDirty = true;
+                            } else {
+                                hasCover = false;
+                            }
+                            fetchLyricsAsync(newTitle, newArtist, dur);
+                        } else if (imgOk && !hasCover && COVER_FILE.exists()) {
+                            coverDirty = true;
+                        }
+
+                        proc.waitFor(2, TimeUnit.SECONDS);
+                        return;
+                    }
+                }
+            }
+            proc.waitFor(2, TimeUnit.SECONDS);
+            isPlaying = false;
+        } catch (Exception ignored) {
+            isPlaying = false;
+        }
+    }
+
+    private static void fetchLyricsAsync(String title, String artist, long duration) {
+        if (fetchingLyrics || "Unknown track".equals(title)) return;
+        fetchingLyrics = true;
+        Thread t = new Thread(() -> {
+            try {
+                String qTitle = URLEncoder.encode(title, StandardCharsets.UTF_8);
+                String qArtist = URLEncoder.encode("Unknown artist".equals(artist) ? "" : artist, StandardCharsets.UTF_8);
+                String urlStr = "https://lrclib.net/api/get?track_name=" + qTitle + "&artist_name=" + qArtist;
+                if (duration > 0) urlStr += "&duration=" + duration;
+
+                HttpURLConnection conn = (HttpURLConnection) URI.create(urlStr).toURL().openConnection();
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("User-Agent", "JernClient-MusicHUD/1.0");
+                conn.setConnectTimeout(4000);
+                conn.setReadTimeout(4000);
+
+                if (conn.getResponseCode() == 200) {
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        StringBuilder sb = new StringBuilder();
+                        String l;
+                        while ((l = br.readLine()) != null) sb.append(l);
+                        JsonObject json = JsonParser.parseString(sb.toString()).getAsJsonObject();
+                        if (json.has("syncedLyrics") && !json.get("syncedLyrics").isJsonNull()) {
+                            syncedLyrics = parseLrc(json.get("syncedLyrics").getAsString());
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                fetchingLyrics = false;
+            }
+        }, "JernClient-LyricsFetcher");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static List<LyricLine> parseLrc(String lrc) {
+        List<LyricLine> out = new ArrayList<>();
+        for (String line : lrc.split("\n")) {
+            Matcher m = LRC_LINE.matcher(line.trim());
+            if (m.matches()) {
+                double min = Double.parseDouble(m.group(1));
+                double sec = Double.parseDouble(m.group(2));
+                double ms = m.group(3) != null ? Double.parseDouble("0." + m.group(3)) : 0.0;
+                String text = m.group(4).trim();
+                if (!text.isEmpty()) {
+                    out.add(new LyricLine(min * 60.0 + sec + ms, text));
+                }
+            }
+        }
+        return out;
+    }
+
+    private static void uploadCoverTextureIfDirty(MinecraftClient mc) {
+        if (!coverDirty || !COVER_FILE.exists()) return;
+        coverDirty = false;
+        try (FileInputStream fis = new FileInputStream(COVER_FILE)) {
+            NativeImage img = NativeImage.read(fis);
+            if (coverTexture != null) {
+                coverTexture.close();
+            }
+            coverTexture = new NativeImageBackedTexture(() -> "jernclient_music_cover", img);
+            mc.getTextureManager().registerTexture(COVER_ID, coverTexture);
+            hasCover = true;
+        } catch (Exception ignored) {
+            hasCover = false;
+        }
+    }
+
+    private static long parseLongSafe(String s) {
+        try { return Long.parseLong(s); } catch (NumberFormatException e) { return 0; }
+    }
+
+    private static String formatTime(long totalSeconds) {
+        long m = totalSeconds / 60;
+        long s = totalSeconds % 60;
+        return m + ":" + (s < 10 ? "0" : "") + s;
+    }
+
+    private static String trimToWidth(String text, int maxW) {
+        if (Gfx.width(text) <= maxW) return text;
+        String dots = "...";
+        int dotsW = Gfx.width(dots);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (Gfx.width(sb.toString() + ch) + dotsW > maxW) break;
+            sb.append(ch);
+        }
+        return sb + dots;
+    }
+
+    @Override
+    public void renderOverlay(DrawContext ctx, MinecraftClient mc, float delta) {
+        if (hideWhenPaused.get() && !isPlaying) return;
+        uploadCoverTextureIfDirty(mc);
+
+        int x = posX.intValue();
+        int y = posY.intValue();
+        int w = width.intValue();
+        int pad = 12;
+        boolean lyrics = showLyrics.get();
+        int h = lyrics ? 116 : 72;
+
+        // Clean borderless translucent rounded card (JernClient Electric theme)
+        Gfx.roundRect(ctx, x, y, w, h, 8, Theme.alpha(Theme.BG_SECOND, 0.88f));
+
+        // 1. Top row: Real Album Art (or music note fallback) + Title/Artist + Equalizer
+        int iconSize = 32;
+        int ix = x + pad;
+        int iy = y + pad;
+        if (hasCover) {
+            ctx.drawTexture(RenderPipelines.GUI_TEXTURED, COVER_ID, ix, iy, 0f, 0f, iconSize, iconSize, iconSize, iconSize);
+        } else {
+            Gfx.roundRect(ctx, ix, iy, iconSize, iconSize, 6, Theme.alpha(Theme.ELECTRIC, 0.14f));
+            Gfx.textCentered(ctx, isPlaying ? "♪" : "II", ix + iconSize / 2, iy + 12, Theme.ELECTRIC);
+        }
+
+        // 5-bar animated equalizer on the right
+        int eqW = 5 * 3 + 4 * 1;
+        int eqX = x + w - pad - eqW;
+        int eqCenterY = iy + iconSize / 2;
+        double t = System.nanoTime() / 160_000_000.0;
+        for (int i = 0; i < 5; i++) {
+            int barH = isPlaying
+                    ? 4 + (int) Math.round((Math.sin(t + i * 1.15) * 0.5 + 0.5) * 8)
+                    : 4;
+            int bx = eqX + i * 4;
+            Gfx.roundRect(ctx, bx, eqCenterY - barH / 2, 2, barH, 1, Theme.ELECTRIC);
+        }
+
+        int textX = ix + iconSize + 10;
+        int maxTextW = Math.max(20, (eqX - textX) - 8);
+        Gfx.text(ctx, trimToWidth(trackTitle.toUpperCase(), maxTextW), textX, iy + 7, 0xFFFFFFFF);
+        Gfx.text(ctx, trimToWidth(trackArtist.toUpperCase(), maxTextW), textX, iy + 18, Theme.alpha(0xFFB8C7D9, 0.72f));
+
+        // 2. Middle row: Elapsed time — thin progress bar — Total duration
+        double livePos = positionSec;
+        if (isPlaying && lastPollMs > 0) {
+            livePos += (System.currentTimeMillis() - lastPollMs) / 1000.0;
+        }
+        if (durationSec > 0 && livePos > durationSec) livePos = durationSec;
+
+        String posStr = formatTime((long) livePos);
+        String durStr = durationSec > 0 ? formatTime(durationSec) : "--:--";
+        int timeY = iy + iconSize + 10;
+
+        Gfx.text(ctx, posStr, x + pad, timeY, Theme.alpha(0xFFB8C7D9, 0.85f));
+        Gfx.textRight(ctx, durStr, x + w - pad, timeY, Theme.alpha(0xFFB8C7D9, 0.85f));
+
+        int barX = x + pad + Gfx.width(posStr) + 8;
+        int barRight = x + w - pad - Gfx.width(durStr) - 8;
+        int barW = Math.max(20, barRight - barX);
+        int barY = timeY + 3;
+
+        Gfx.roundRect(ctx, barX, barY, barW, 2, 1, Theme.alpha(0xFFFFFFFF, 0.16f));
+        float progress = durationSec > 0 ? (float) (livePos / durationSec) : 0f;
+        int fillW = Math.max(progress > 0 ? 3 : 0, Math.round(barW * progress));
+        if (fillW > 0) {
+            Gfx.roundRect(ctx, barX, barY, fillW, 2, 1, Theme.ELECTRIC);
+        }
+
+        // 3. Bottom row: Real synced lyrics with smooth slide-up + fade-in animation
+        if (lyrics) {
+            int ly = timeY + 19;
+            int maxLyricW = w - pad * 2;
+            List<LyricLine> list = syncedLyrics;
+            if (!list.isEmpty()) {
+                int idx = 0;
+                for (int i = 0; i < list.size(); i++) {
+                    if (list.get(i).timeSec <= livePos) idx = i;
+                    else break;
+                }
+
+                if (idx != lastLyricIdx) {
+                    lastLyricIdx = idx;
+                    lyricChangeMs = System.currentTimeMillis();
+                }
+
+                // Smooth ease-out curve over 300ms
+                float rawT = Math.min(1.0f, (System.currentTimeMillis() - lyricChangeMs) / 300.0f);
+                float ease = 1.0f - (float) Math.pow(1.0 - rawT, 3);
+                int slideOffset = Math.round((1.0f - ease) * 6.0f);
+
+                String prev = idx > 0 ? list.get(idx - 1).text.toUpperCase() : "";
+                String curr = list.get(idx).text.toUpperCase();
+                String next = idx + 1 < list.size() ? list.get(idx + 1).text.toUpperCase() : "";
+
+                // Dimmed surrounding lines fade in smoothly
+                int sideAlpha = Math.max(15, Math.round(90 * ease));
+                int sideColor = (sideAlpha << 24) | 0xB8C7D9;
+
+                // Active line slides up and fades to bright white
+                int mainAlpha = Math.max(20, Math.round(255 * ease));
+                int mainColor = (mainAlpha << 24) | 0xFFFFFF;
+
+                Gfx.text(ctx, trimToWidth(prev, maxLyricW), x + pad, ly + slideOffset, sideColor);
+                Gfx.text(ctx, trimToWidth(curr, maxLyricW), x + pad, ly + 13 + slideOffset, mainColor);
+                Gfx.text(ctx, trimToWidth(next, maxLyricW), x + pad, ly + 26 + slideOffset, sideColor);
+            } else {
+                lastLyricIdx = -1;
+                Gfx.text(ctx, trimToWidth(fetchingLyrics ? "LOADING LYRICS..." : "NO SYNCED LYRICS", maxLyricW), x + pad, ly + 13, Theme.alpha(0xFFB8C7D9, 0.45f));
+            }
+        }
+    }
+}
