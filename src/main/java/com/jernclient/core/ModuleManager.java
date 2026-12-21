@@ -58,6 +58,7 @@ public final class ModuleManager {
         // Client
         register(new NotificationsModule());
         register(new SusChunkFinderModule());
+        register(new MusicHudModule());
     }
 
     private static void register(Module m) { MODULES.add(m); }
