@@ -18,9 +18,11 @@ import net.minecraft.client.gui.DrawContext;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
-/** Advanced Storage ESP with per-type toggles, custom colors, per-type tracers, floating labels, and caching. */
+/** Advanced Storage ESP with per-type toggles, custom colors, per-type tracers, glow halo, reveal animation, and caching. */
 public final class StorageFinderModule extends HudModule implements HudOverlay {
     // General & performance settings
     private final BoolSetting showHud = add(new BoolSetting("Show in HUD", true));
@@ -36,6 +38,12 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
     private final BoolSetting distFade = add(new BoolSetting("Distance fade", true));
     private final BoolSetting pulseNearest = add(new BoolSetting("Pulse nearest", true));
 
+    // Anubis-style visual settings
+    private final BoolSetting glow = add(new BoolSetting("Glow halo", true));
+    private final BoolSetting revealAnim = add(new BoolSetting("Reveal animation", true));
+    private final NumberSetting fillAlpha = add(new NumberSetting("Fill alpha", 0.25, 0.0, 1.0, 0.05));
+    private final NumberSetting boxSize = add(new NumberSetting("Box size", 1.0, 0.1, 1.5, 0.1));
+
     // Individual storage type toggles, colors (from Anubis StorageEspModule), and per-type tracers
     private final TypeCfg chests   = new TypeCfg("Chests",              true,  0x9C5B00); // Chest
     private final TypeCfg barrels  = new TypeCfg("Trapped / Barrels",   true,  0x644AB2); // Barrel
@@ -45,6 +53,9 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
     private final TypeCfg other    = new TypeCfg("Other storage",       true,  0x8A7E66); // Spawner / Other
 
     private final EspStyle style = new EspStyle(this, Theme.ELECTRIC & 0xFFFFFF);
+
+    private static final double REVEAL_NANOS = 380_000_000.0;
+    private final Map<Long, Long> firstSeen = new HashMap<>();
 
     private final class TypeCfg {
         final BoolSetting enabled;
@@ -138,158 +149,4 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
 
         filtered.sort(Comparator.comparingDouble(s -> sq(s.x() + 0.5 - px) + sq(s.y() + 0.5 - py) + sq(s.z() + 0.5 - pz)));
 
-        int maxRender = Math.max(1, style.maxTargets.intValue());
-        int maxHud = Math.max(0, maxEntries.intValue());
-        int limit = Math.min(Math.max(maxRender, maxHud), filtered.size());
-
-        List<CachedSpot> nextRender = new ArrayList<>(Math.min(maxRender, limit));
-        List<CachedSpot> nextHud = new ArrayList<>(Math.min(maxHud, limit));
-
-        for (int i = 0; i < limit; i++) {
-            StorageScanner.Spot s = filtered.get(i);
-            TypeCfg cfg = cfgFor(s.kind());
-            double dx = s.x() + 0.5 - px;
-            double dy = s.y() + 0.5 - py;
-            double dz = s.z() + 0.5 - pz;
-            double d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-            int rgb = byType.get() ? (cfg.color.rgb() & 0xFFFFFF) : style.color.rgb();
-            String shortLabel = s.kind().label.split(" ")[0];
-            String dir = BaseFinder.compass(dx, dz) + " " + BaseFinder.fmtDist(Math.sqrt(dx * dx + dz * dz));
-            String coords = s.x() + ", " + s.y() + ", " + s.z();
-            CachedSpot cs = new CachedSpot(s, d, shortLabel, dir, coords, rgb, cfg.tracers.get());
-            if (i < maxRender) nextRender.add(cs);
-            if (i < maxHud) nextHud.add(cs);
-        }
-
-        List<HudCount> nextCounts = new ArrayList<>();
-        for (StorageScanner.Kind k : StorageScanner.Kind.values()) {
-            if (!isKindEnabled(k)) continue;
-            int c = StorageScanner.count(k);
-            if (c > 0) {
-                nextCounts.add(new HudCount(k.label, c, byType.get() ? colorFor(k) : style.color.rgb()));
-            }
-        }
-
-        int w = Gfx.width("STORAGE ESP") + 28;
-        int rows = 0;
-        if (nextCounts.isEmpty()) {
-            w = Math.max(w, Gfx.width("No storage nearby") + 16);
-            rows = 1;
-        } else {
-            for (HudCount hc : nextCounts) {
-                w = Math.max(w, 10 + Gfx.width(hc.label) + 14 + Gfx.width(String.valueOf(hc.count)) + 14);
-                rows++;
-            }
-            for (CachedSpot cs : nextHud) {
-                w = Math.max(w, 10 + Gfx.width(cs.shortLabel + "  " + cs.dir + "  " + cs.coords) + 14);
-                rows++;
-            }
-        }
-
-        renderCache = nextRender;
-        countCache = nextCounts;
-        hudEntryCache = nextHud;
-        cachedHudW = w;
-        cachedHudH = 19 + rows * 11 + (nextHud.isEmpty() || nextCounts.isEmpty() ? 4 : 10);
-    }
-
-    @Override
-    public void renderOverlay(DrawContext ctx, MinecraftClient mc, float tickDelta) {
-        if (!gateOk) return;
-        boolean doFill = boxFill.get();
-        boolean doOutline = style.outline.get();
-        boolean doTracer = style.tracer.get();
-        boolean doLabels = showLabels.get();
-        if (!doFill && !doOutline && !doTracer && !doLabels) return;
-
-        List<CachedSpot> list = renderCache;
-        if (list.isEmpty()) return;
-
-        Overlay3D o = Overlay3D.begin(ctx, mc, tickDelta);
-        if (o == null) return;
-
-        String origin = style.origin.get();
-        int lineW = style.width.intValue();
-        double maxD = maxDistance.get();
-        double lblD = labelDist.get();
-        boolean fade = distFade.get();
-        boolean pulse = pulseNearest.get();
-        float pulseWave = pulse ? (float) (0.78 + 0.22 * Math.sin(System.nanoTime() / 220_000_000.0)) : 1.0f;
-
-        for (int i = 0; i < list.size(); i++) {
-            CachedSpot cs = list.get(i);
-            StorageScanner.Spot s = cs.spot;
-
-            float alpha = 1.0f;
-            if (fade && maxD > 1.0) {
-                alpha = 1.0f - ((float) Math.min(1.0, cs.dist / maxD) * 0.72f);
-            }
-            if (i == 0 && pulse) alpha = Math.min(1.0f, alpha * pulseWave);
-
-            int base = 0xFF000000 | cs.rgb;
-            int outlineCol = Theme.alpha(base, alpha);
-            int fillCol = Theme.alpha(base, alpha * 0.16f);
-
-            if (doFill || doOutline) {
-                o.blockEsp(s.x(), s.y(), s.z(), doFill, doOutline, fillCol, outlineCol, lineW);
-            }
-            if (doTracer && cs.tracerOn) {
-                o.tracer(origin, s.x() + 0.5, s.y() + 0.5, s.z() + 0.5, Theme.alpha(base, alpha * 0.65f), lineW);
-            }
-            if (doLabels && cs.dist <= lblD) {
-                o.label(cs.shortLabel, s.x() + 0.5, s.y() + 1.25, s.z() + 0.5, base, alpha);
-            }
-        }
-    }
-
-    @Override protected int hudWidth(MinecraftClient mc) {
-        if (!showHud.get()) return 0;
-        return !gateOk ? Gfx.width(Gate.MESSAGE) + 16 : cachedHudW;
-    }
-
-    @Override protected int hudHeight(MinecraftClient mc) {
-        if (!showHud.get()) return 0;
-        return !gateOk ? 32 : cachedHudH;
-    }
-
-    @Override protected void drawHud(DrawContext ctx, MinecraftClient mc, int x, int y) {
-        int w = hudWidth(mc);
-        int h = hudHeight(mc);
-        if (w <= 0 || h <= 0) return;
-
-        Gfx.roundRect(ctx, x, y, w, h, 6, Theme.alpha(Theme.BG_SECOND, 0.86f));
-        Gfx.border(ctx, x, y, w, h, Theme.alpha(Theme.BORDER, 0.75f));
-        Gfx.rect(ctx, x + 6, y, w - 12, 1, Theme.alpha(Theme.ELECTRIC, 0.8f));
-
-        Gfx.text(ctx, "STORAGE ESP", x + 8, y + 6, Theme.ELECTRIC);
-        List<HudCount> counts = countCache;
-        int total = 0;
-        for (HudCount hc : counts) total += hc.count;
-        if (gateOk && total > 0) Gfx.textRight(ctx, String.valueOf(total), x + w - 8, y + 6, Theme.alpha(0xFFB8C7D9, 0.85f));
-
-        int ly = y + 19;
-        if (!gateOk) { Gfx.text(ctx, Gate.MESSAGE, x + 8, ly, Theme.alpha(0xFFB8C7D9, 0.85f)); return; }
-        if (counts.isEmpty()) { Gfx.text(ctx, "No storage nearby", x + 8, ly, Theme.alpha(0xFFB8C7D9, 0.65f)); return; }
-
-        for (HudCount hc : counts) {
-            int dotCol = 0xFF000000 | hc.rgb;
-            Gfx.roundRect(ctx, x + 8, ly + 2, 4, 4, 2, dotCol);
-            Gfx.text(ctx, hc.label, x + 16, ly, Theme.WHITE);
-            Gfx.textRight(ctx, String.valueOf(hc.count), x + w - 8, ly, dotCol);
-            ly += 11;
-        }
-
-        List<CachedSpot> entries = hudEntryCache;
-        if (!entries.isEmpty()) {
-            Gfx.rect(ctx, x + 8, ly + 2, w - 16, 1, Theme.alpha(Theme.BORDER, 0.65f));
-            ly += 7;
-            for (CachedSpot cs : entries) {
-                int dotCol = 0xFF000000 | cs.rgb;
-                Gfx.roundRect(ctx, x + 8, ly + 2, 3, 3, 1, dotCol);
-                Gfx.text(ctx, cs.shortLabel + "  " + cs.dir, x + 14, ly, Theme.alpha(0xFFFFFFFF, 0.92f));
-                Gfx.textRight(ctx, cs.coords, x + w - 8, ly, Theme.alpha(0xFFB8C7D9, 0.65f));
-                ly += 11;
-            }
-        }
-    }
-}
+        int maxRender = Math.max(1
