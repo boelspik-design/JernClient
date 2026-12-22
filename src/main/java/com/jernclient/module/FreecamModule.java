@@ -8,49 +8,151 @@ import com.jernclient.setting.NumberSetting;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.network.OtherClientPlayerEntity;
+import net.minecraft.client.option.Perspective;
+import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
 import org.lwjgl.glfw.GLFW;
 
 /**
- * Freecam (default key U): detaches the camera from your player. Your character stands still
- * while you fly the camera around smoothly.
+ * Freecam (default key U): Anubis-style detached camera with vertical speed,
+ * scroll-wheel speed scaling, smooth gliding, keep-walking, and body toggle.
  */
 public final class FreecamModule extends Module implements HudOverlay {
-    private final NumberSetting speed = add(new NumberSetting("Speed", 1.5, 0.5, 5, 0.25));
+    private static final int WALK_FWD = 1;
+    private static final int WALK_BACK = 2;
+    private static final int WALK_LEFT = 4;
+    private static final int WALK_RIGHT = 8;
+    private static final int WALK_JUMP = 16;
+    private static final int WALK_SNEAK = 32;
+    private static final int WALK_SPRINT = 64;
+
+    public static volatile FreecamModule active;
+
+    private final NumberSetting speed = add(new NumberSetting("Speed", 1.0, 0.1, 50.0, 0.1));
+    private final NumberSetting verticalSpeed = add(new NumberSetting("Vertical", 1.0, 0.2, 5.0, 0.05));
     private final NumberSetting sprintMult = add(new NumberSetting("Sprint boost", 2.0, 1.0, 4.0, 0.25));
-    private final BoolSetting smoothMove = add(new BoolSetting("Smooth glide", true));
-    private final BoolSetting lockPlayer = add(new BoolSetting("Lock player", true));
+    private final BoolSetting smoothing = add(new BoolSetting("Smooth", true));
+    private final BoolSetting showOwnBody = add(new BoolSetting("Body", true));
+    private final BoolSetting bodyFollowsKeys = add(new BoolSetting("Keys Move Body", false));
+    private final BoolSetting keepWalking = add(new BoolSetting("Keep Walking", true));
+    private final BoolSetting scrollSpeed = add(new BoolSetting("Scroll Speed", true));
+    private final BoolSetting scrollResets = add(new BoolSetting("Reset Scroll Speed", true));
 
     private OtherClientPlayerEntity cam;
     private float savedYaw, savedPitch;
+    private boolean cullBefore;
+    private Perspective viewBefore;
+    private boolean viewPushed;
     private double velX, velY, velZ;
-    private boolean fwd, back, left, right, up, down, sprint;
+    private int walk;
+    private float scrolled = 1.0f;
 
     public FreecamModule() {
-        super("Freecam", "Detach the camera and fly around while your player stays where it is.", Category.MISC, false);
+        super("Freecam", "Detached camera with Anubis-style controls.", Category.MISC, false);
         setDefaultKey(GLFW.GLFW_KEY_U);
     }
 
-    @Override protected void onEnable() {
+    @Override
+    protected void onEnable() {
         MinecraftClient mc = MinecraftClient.getInstance();
         if (mc.player == null || mc.world == null) return;
+
         cam = new OtherClientPlayerEntity(mc.world, mc.player.getGameProfile());
         cam.copyPositionAndRotation(mc.player);
         cam.noClip = true;
+
         savedYaw = mc.player.getYaw();
         savedPitch = mc.player.getPitch();
         velX = velY = velZ = 0;
+        scrolled = 1.0f;
+
+        viewPushed = false;
+        if (showOwnBody.get()) {
+            viewBefore = mc.options.getPerspective();
+            if (viewBefore.isFirstPerson()) {
+                mc.options.setPerspective(Perspective.THIRD_PERSON_BACK);
+                viewPushed = true;
+            }
+        }
+
+        cullBefore = mc.chunkCullingEnabled;
+        mc.chunkCullingEnabled = false;
+
+        walk = 0;
+        absorbWalk(mc);
+
         mc.setCameraEntity(cam);
+        active = this;
     }
 
-    @Override protected void onDisable() {
+    @Override
+    protected void onDisable() {
         MinecraftClient mc = MinecraftClient.getInstance();
+        if (active == this) active = null;
+
+        if (viewPushed && viewBefore != null) {
+            mc.options.setPerspective(viewBefore);
+            viewPushed = false;
+        }
+
+        mc.chunkCullingEnabled = cullBefore;
+
         if (mc.player != null) {
             mc.setCameraEntity(mc.player);
             mc.player.setYaw(savedYaw);
             mc.player.setPitch(savedPitch);
         }
+
         cam = null;
         velX = velY = velZ = 0;
+        walk = 0;
+        scrolled = 1.0f;
+    }
+
+    private void absorbWalk(MinecraftClient mc) {
+        if (!keepWalking.get() || mc.player == null) return;
+        var o = mc.options;
+        if (o.forwardKey.isPressed()) walk |= WALK_FWD;
+        if (o.backKey.isPressed()) walk |= WALK_BACK;
+        if (o.leftKey.isPressed()) walk |= WALK_LEFT;
+        if (o.rightKey.isPressed()) walk |= WALK_RIGHT;
+        if (o.jumpKey.isPressed()) walk |= WALK_JUMP;
+        if (o.sneakKey.isPressed() || mc.player.isSneaking()) walk |= WALK_SNEAK;
+        if (o.sprintKey.isPressed()) walk |= WALK_SPRINT;
+
+        if ((walk & (WALK_FWD | WALK_BACK | WALK_LEFT | WALK_RIGHT)) == 0) {
+            Vec3d motion = mc.player.getVelocity();
+            if (motion.x * motion.x + motion.z * motion.z >= 1e-8) {
+                double yaw = Math.toRadians(mc.player.getYaw());
+                double lx = -Math.sin(yaw);
+                double lz = Math.cos(yaw);
+                double along = motion.x * lx + motion.z * lz;
+                double across = motion.z * lx - motion.x * lz;
+                if (Math.abs(along) >= Math.abs(across)) {
+                    if (along > 0.01) walk |= WALK_FWD;
+                    else if (along < -0.01) walk |= WALK_BACK;
+                } else {
+                    if (across > 0.01) walk |= WALK_LEFT;
+                    else if (across < -0.01) walk |= WALK_RIGHT;
+                }
+            }
+        }
+    }
+
+    private float flySpeed() {
+        float base = speed.get().floatValue();
+        if (!scrollResets.get()) return base;
+        return MathHelper.clamp(base * scrolled, 0.1f, 50.0f);
+    }
+
+    /** Optional hook: call from your mouse-scroll mixin if you have one. */
+    public static boolean scroll(double amount) {
+        FreecamModule module = active;
+        if (module == null || !module.scrollSpeed.get() || amount == 0.0) return false;
+        float factor = amount > 0.0 ? 1.2f : 0.8333333f;
+        float base = module.speed.get().floatValue();
+        module.scrolled = MathHelper.clamp(module.scrolled * factor, 0.1f / Math.max(0.1f, base), 50.0f / Math.max(0.1f, base));
+        return true;
     }
 
     /** Runs at the start of every tick, before the player reads its movement keys. */
@@ -62,23 +164,25 @@ public final class FreecamModule extends Module implements HudOverlay {
             setEnabled(false, false);
             return;
         }
-        var o = mc.options;
-        fwd = o.forwardKey.isPressed();
-        back = o.backKey.isPressed();
-        left = o.leftKey.isPressed();
-        right = o.rightKey.isPressed();
-        up = o.jumpKey.isPressed();
-        down = o.sneakKey.isPressed();
-        sprint = o.sprintKey.isPressed();
 
-        if (lockPlayer.get() && mc.currentScreen == null) {
-            o.forwardKey.setPressed(false);
-            o.backKey.setPressed(false);
-            o.leftKey.setPressed(false);
-            o.rightKey.setPressed(false);
-            o.jumpKey.setPressed(false);
-            o.sneakKey.setPressed(false);
-            o.sprintKey.setPressed(false);
+        var o = mc.options;
+        boolean fwd = o.forwardKey.isPressed();
+        boolean back = o.backKey.isPressed();
+        boolean left = o.leftKey.isPressed();
+        boolean right = o.rightKey.isPressed();
+        boolean up = o.jumpKey.isPressed();
+        boolean down = o.sneakKey.isPressed();
+        boolean sprint = o.sprintKey.isPressed();
+
+        boolean moveBody = bodyFollowsKeys.get();
+        if (mc.currentScreen == null) {
+            o.forwardKey.setPressed(moveBody ? fwd : (walk & WALK_FWD) != 0);
+            o.backKey.setPressed(moveBody ? back : (walk & WALK_BACK) != 0);
+            o.leftKey.setPressed(moveBody ? left : (walk & WALK_LEFT) != 0);
+            o.rightKey.setPressed(moveBody ? right : (walk & WALK_RIGHT) != 0);
+            o.jumpKey.setPressed(moveBody ? up : (walk & WALK_JUMP) != 0);
+            o.sneakKey.setPressed(moveBody ? down : (walk & WALK_SNEAK) != 0);
+            o.sprintKey.setPressed(moveBody ? sprint : (walk & WALK_SPRINT) != 0);
             o.attackKey.setPressed(false);
             o.useKey.setPressed(false);
         }
@@ -89,27 +193,24 @@ public final class FreecamModule extends Module implements HudOverlay {
 
         double targetX = 0, targetY = 0, targetZ = 0;
         if (mc.currentScreen == null) {
-            double yaw = Math.toRadians(cam.getYaw()), pitch = Math.toRadians(cam.getPitch());
-            double fx = -Math.sin(yaw) * Math.cos(pitch), fy = -Math.sin(pitch), fz = Math.cos(yaw) * Math.cos(pitch);
-            double rx = -Math.cos(yaw), rz = -Math.sin(yaw);
-            double mx = 0, my = 0, mz = 0;
-            if (fwd) { mx += fx; my += fy; mz += fz; }
-            if (back) { mx -= fx; my -= fy; mz -= fz; }
-            if (right) { mx += rx; mz += rz; }
-            if (left) { mx -= rx; mz -= rz; }
-            if (up) my += 1;
-            if (down) my -= 1;
-            double len = Math.sqrt(mx * mx + my * my + mz * mz);
-            if (len > 1e-6) {
-                double step = 0.6 * speed.get() * (sprint ? sprintMult.get() : 1.0);
-                targetX = (mx / len) * step;
-                targetY = (my / len) * step;
-                targetZ = (mz / len) * step;
-            }
+            double ahead = (fwd ? 1 : 0) - (back ? 1 : 0);
+            double side = (left ? 1 : 0) - (right ? 1 : 0);
+            double rise = (up ? 1 : 0) - (down ? 1 : 0);
+
+            double yaw = Math.toRadians(cam.getYaw());
+            double lx = -Math.sin(yaw);
+            double lz = Math.cos(yaw);
+            double leftX = lz;
+            double leftZ = -lx;
+
+            double step = flySpeed() * (smoothing.get() ? 0.5 : 1.0) * (sprint ? sprintMult.get() : 1.0);
+            targetX = (lx * ahead + leftX * side) * step;
+            targetY = rise * step * verticalSpeed.get();
+            targetZ = (lz * ahead + leftZ * side) * step;
         }
 
-        if (smoothMove.get()) {
-            double blend = 0.35; // smooth acceleration & gentle stop
+        if (smoothing.get()) {
+            double blend = 0.35;
             velX += (targetX - velX) * blend;
             velY += (targetY - velY) * blend;
             velZ += (targetZ - velZ) * blend;
@@ -129,7 +230,8 @@ public final class FreecamModule extends Module implements HudOverlay {
     }
 
     /** Runs every frame so the camera turns smoothly with the mouse. */
-    @Override public void renderOverlay(DrawContext ctx, MinecraftClient mc, float tickDelta) {
+    @Override
+    public void renderOverlay(DrawContext ctx, MinecraftClient mc, float tickDelta) {
         if (cam == null || mc.player == null) return;
         float yaw = mc.player.getYaw();
         float pitch = mc.player.getPitch();
