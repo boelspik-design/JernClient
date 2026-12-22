@@ -229,8 +229,8 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
 
         boolean doGlow = glow.get();
         boolean doReveal = revealAnim.get();
-        float fAlpha = (float) fillAlpha.get();
-        float bSize = (float) boxSize.get();
+        float fAlpha = fillAlpha.get().floatValue();
+        float bSize = boxSize.get().floatValue();
 
         for (int i = 0; i < list.size(); i++) {
             CachedSpot cs = list.get(i);
