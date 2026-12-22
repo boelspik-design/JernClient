@@ -149,4 +149,182 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
 
         filtered.sort(Comparator.comparingDouble(s -> sq(s.x() + 0.5 - px) + sq(s.y() + 0.5 - py) + sq(s.z() + 0.5 - pz)));
 
-        int maxRender = Math.max(1
+        int maxRender = Math.max(1, style.maxTargets.intValue());
+        int maxHud = Math.max(0, maxEntries.intValue());
+        int limit = Math.min(Math.max(maxRender, maxHud), filtered.size());
+
+        List<CachedSpot> nextRender = new ArrayList<>(Math.min(maxRender, limit));
+        List<CachedSpot> nextHud = new ArrayList<>(Math.min(maxHud, limit));
+
+        for (int i = 0; i < limit; i++) {
+            StorageScanner.Spot s = filtered.get(i);
+            TypeCfg cfg = cfgFor(s.kind());
+            double dx = s.x() + 0.5 - px;
+            double dy = s.y() + 0.5 - py;
+            double dz = s.z() + 0.5 - pz;
+            double d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            int rgb = byType.get() ? (cfg.color.rgb() & 0xFFFFFF) : style.color.rgb();
+            String shortLabel = s.kind().label.split(" ")[0];
+            String dir = BaseFinder.compass(dx, dz) + " " + BaseFinder.fmtDist(Math.sqrt(dx * dx + dz * dz));
+            String coords = s.x() + ", " + s.y() + ", " + s.z();
+            CachedSpot cs = new CachedSpot(s, d, shortLabel, dir, coords, rgb, cfg.tracers.get());
+            if (i < maxRender) nextRender.add(cs);
+            if (i < maxHud) nextHud.add(cs);
+        }
+
+        List<HudCount> nextCounts = new ArrayList<>();
+        for (StorageScanner.Kind k : StorageScanner.Kind.values()) {
+            if (!isKindEnabled(k)) continue;
+            int c = StorageScanner.count(k);
+            if (c > 0) {
+                nextCounts.add(new HudCount(k.label, c, byType.get() ? colorFor(k) : style.color.rgb()));
+            }
+        }
+
+        int w = Gfx.width("STORAGE ESP") + 28;
+        int rows = 0;
+        if (nextCounts.isEmpty()) {
+            w = Math.max(w, Gfx.width("No storage nearby") + 16);
+            rows = 1;
+        } else {
+            for (HudCount hc : nextCounts) {
+                w = Math.max(w, 10 + Gfx.width(hc.label) + 14 + Gfx.width(String.valueOf(hc.count)) + 14);
+                rows++;
+            }
+            for (CachedSpot cs : nextHud) {
+                w = Math.max(w, 10 + Gfx.width(cs.shortLabel + "  " + cs.dir + "  " + cs.coords) + 14);
+                rows++;
+            }
+        }
+
+        renderCache = nextRender;
+        countCache = nextCounts;
+        hudEntryCache = nextHud;
+        cachedHudW = w;
+        cachedHudH = 19 + rows * 11 + (nextHud.isEmpty() || nextCounts.isEmpty() ? 4 : 10);
+    }
+
+    @Override
+    public void renderOverlay(DrawContext ctx, MinecraftClient mc, float tickDelta) {
+        if (!gateOk) return;
+        boolean doFill = boxFill.get();
+        boolean doOutline = style.outline.get();
+        boolean doTracer = style.tracer.get();
+        boolean doLabels = showLabels.get();
+        if (!doFill && !doOutline && !doTracer && !doLabels) return;
+
+        List<CachedSpot> list = renderCache;
+        if (list.isEmpty()) return;
+
+        Overlay3D o = Overlay3D.begin(ctx, mc, tickDelta);
+        if (o == null) return;
+
+        String origin = style.origin.get();
+        int lineW = style.width.intValue();
+        double lblD = labelDist.get();
+        boolean fade = distFade.get();
+        boolean pulse = pulseNearest.get();
+        long now = System.nanoTime();
+        float pulseWave = pulse ? (float) (0.78 + 0.22 * Math.sin(now / 220_000_000.0)) : 1.0f;
+
+        boolean doGlow = glow.get();
+        boolean doReveal = revealAnim.get();
+        float fAlpha = (float) fillAlpha.get();
+        float bSize = (float) boxSize.get();
+
+        for (int i = 0; i < list.size(); i++) {
+            CachedSpot cs = list.get(i);
+            StorageScanner.Spot s = cs.spot;
+
+            // Anubis 64 -> 256 distance fade curve
+            float alpha = 1.0f;
+            if (fade && cs.dist > 64.0) {
+                float tDist = (float) Math.min(1.0, (cs.dist - 64.0) / 192.0);
+                alpha = 1.0f - 0.55f * tDist * tDist;
+            }
+
+            // Anubis 380ms reveal animation
+            float scale = bSize;
+            if (doReveal) {
+                long key = (((long) s.x() & 0x3FFFFFFL) << 38) | (((long) s.z() & 0x3FFFFFFL) << 12) | ((long) s.y() & 0xFFFL);
+                long born = firstSeen.computeIfAbsent(key, k -> now);
+                float t = Math.min(1.0f, (float) (now - born) / (float) REVEAL_NANOS);
+                float inv = 1.0f - t;
+                alpha *= 1.0f - inv * inv * inv; // easeOutCubic
+                if (t < 1.0f) {
+                    float u = t - 1.0f;
+                    float back = 1.0f + 2.70158f * u * u * u + 1.70158f * u * u; // easeOutBack
+                    scale *= 0.55f + 0.45f * back;
+                }
+            }
+
+            if (i == 0 && pulse) alpha = Math.min(1.0f, alpha * pulseWave);
+            if (alpha < 0.02f) continue;
+
+            int base = 0xFF000000 | cs.rgb;
+            int outlineCol = Theme.alpha(base, alpha);
+            int fillCol = fAlpha > 0.0f ? Theme.alpha(base, alpha * fAlpha) : 0;
+
+            if (doFill || doOutline) {
+                o.blockEsp(s.x(), s.y(), s.z(), doFill && fAlpha > 0.0f, doOutline, doGlow, scale, fillCol, outlineCol, lineW);
+            }
+            if (doTracer && cs.tracerOn) {
+                o.tracer(origin, s.x() + 0.5, s.y() + 0.5, s.z() + 0.5, Theme.alpha(base, alpha * 0.65f), lineW);
+            }
+            if (doLabels && cs.dist <= lblD) {
+                o.label(cs.shortLabel, s.x() + 0.5, s.y() + 1.25, s.z() + 0.5, base, alpha);
+            }
+        }
+    }
+
+    @Override protected int hudWidth(MinecraftClient mc) {
+        if (!showHud.get()) return 0;
+        return !gateOk ? Gfx.width(Gate.MESSAGE) + 16 : cachedHudW;
+    }
+
+    @Override protected int hudHeight(MinecraftClient mc) {
+        if (!showHud.get()) return 0;
+        return !gateOk ? 32 : cachedHudH;
+    }
+
+    @Override protected void drawHud(DrawContext ctx, MinecraftClient mc, int x, int y) {
+        int w = hudWidth(mc);
+        int h = hudHeight(mc);
+        if (w <= 0 || h <= 0) return;
+
+        Gfx.roundRect(ctx, x, y, w, h, 6, Theme.alpha(Theme.BG_SECOND, 0.86f));
+        Gfx.border(ctx, x, y, w, h, Theme.alpha(Theme.BORDER, 0.75f));
+        Gfx.rect(ctx, x + 6, y, w - 12, 1, Theme.alpha(Theme.ELECTRIC, 0.8f));
+
+        Gfx.text(ctx, "STORAGE ESP", x + 8, y + 6, Theme.ELECTRIC);
+        List<HudCount> counts = countCache;
+        int total = 0;
+        for (HudCount hc : counts) total += hc.count;
+        if (gateOk && total > 0) Gfx.textRight(ctx, String.valueOf(total), x + w - 8, y + 6, Theme.alpha(0xFFB8C7D9, 0.85f));
+
+        int ly = y + 19;
+        if (!gateOk) { Gfx.text(ctx, Gate.MESSAGE, x + 8, ly, Theme.alpha(0xFFB8C7D9, 0.85f)); return; }
+        if (counts.isEmpty()) { Gfx.text(ctx, "No storage nearby", x + 8, ly, Theme.alpha(0xFFB8C7D9, 0.65f)); return; }
+
+        for (HudCount hc : counts) {
+            int dotCol = 0xFF000000 | hc.rgb;
+            Gfx.roundRect(ctx, x + 8, ly + 2, 4, 4, 2, dotCol);
+            Gfx.text(ctx, hc.label, x + 16, ly, Theme.WHITE);
+            Gfx.textRight(ctx, String.valueOf(hc.count), x + w - 8, ly, dotCol);
+            ly += 11;
+        }
+
+        List<CachedSpot> entries = hudEntryCache;
+        if (!entries.isEmpty()) {
+            Gfx.rect(ctx, x + 8, ly + 2, w - 16, 1, Theme.alpha(Theme.BORDER, 0.65f));
+            ly += 7;
+            for (CachedSpot cs : entries) {
+                int dotCol = 0xFF000000 | cs.rgb;
+                Gfx.roundRect(ctx, x + 8, ly + 2, 3, 3, 1, dotCol);
+                Gfx.text(ctx, cs.shortLabel + "  " + cs.dir, x + 14, ly, Theme.alpha(0xFFFFFFFF, 0.92f));
+                Gfx.textRight(ctx, cs.coords, x + w - 8, ly, Theme.alpha(0xFFB8C7D9, 0.65f));
+                ly += 11;
+            }
+        }
+    }
+}
