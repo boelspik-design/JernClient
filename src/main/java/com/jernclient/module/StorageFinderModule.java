@@ -11,6 +11,7 @@ import com.jernclient.render.Gate;
 import com.jernclient.render.HudOverlay;
 import com.jernclient.render.Overlay3D;
 import com.jernclient.setting.BoolSetting;
+import com.jernclient.setting.ColorSetting;
 import com.jernclient.setting.NumberSetting;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
@@ -19,21 +20,12 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 
-/** Advanced Storage ESP with per-type toggles, floating labels, filled box/outline/tracer modes, and zero-lag caching. */
+/** Advanced Storage ESP with per-type toggles, custom colors, per-type tracers, floating labels, and caching. */
 public final class StorageFinderModule extends HudModule implements HudOverlay {
-    private static final int[] KIND_COLORS = {
-            0xFFC24D, // Chest
-            0xD9954A, // Trapped Chest / Barrel
-            0xB27CFF, // Ender Chest
-            0xFF6AC1, // Shulker Box
-            0xFF7A59, // Furnace / Hopper
-            0x9AA7B8  // Other
-    };
-
     // General & performance settings
     private final BoolSetting showHud = add(new BoolSetting("Show in HUD", true));
     private final NumberSetting radius = add(new NumberSetting("Radius (chunks)", 6, 1, 12, 1));
-    private final NumberSetting maxDistance = add(new NumberSetting("Render distance", 96, 16, 192, 8));
+    private final NumberSetting maxDistance = add(new NumberSetting("Render distance", 256, 16, 256, 8));
     private final NumberSetting maxEntries = add(new NumberSetting("HUD entries", 5, 0, 10, 1));
 
     // ESP Style settings
@@ -44,17 +36,29 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
     private final BoolSetting distFade = add(new BoolSetting("Distance fade", true));
     private final BoolSetting pulseNearest = add(new BoolSetting("Pulse nearest", true));
 
-    // Individual storage type toggles
-    private final BoolSetting showChests = add(new BoolSetting("Chests", true));
-    private final BoolSetting showBarrels = add(new BoolSetting("Trapped / Barrels", true));
-    private final BoolSetting showEnder = add(new BoolSetting("Ender Chests", true));
-    private final BoolSetting showShulkers = add(new BoolSetting("Shulker Boxes", true));
-    private final BoolSetting showUtility = add(new BoolSetting("Furnaces / Hoppers", true));
-    private final BoolSetting showOther = add(new BoolSetting("Other storage", true));
+    // Individual storage type toggles, colors (from Anubis StorageEspModule), and per-type tracers
+    private final TypeCfg chests   = new TypeCfg("Chests",              true,  0x9C5B00); // Chest
+    private final TypeCfg barrels  = new TypeCfg("Trapped / Barrels",   true,  0x644AB2); // Barrel
+    private final TypeCfg ender    = new TypeCfg("Ender Chests",        true,  0x7501FF); // Ender Chest
+    private final TypeCfg shulkers = new TypeCfg("Shulker Boxes",       true,  0x86009E); // Shulker Box
+    private final TypeCfg utility  = new TypeCfg("Furnaces / Hoppers",  false, 0x646464); // Furnace / Hopper
+    private final TypeCfg other    = new TypeCfg("Other storage",       true,  0x8A7E66); // Spawner / Other
 
     private final EspStyle style = new EspStyle(this, Theme.ELECTRIC & 0xFFFFFF);
 
-    private record CachedSpot(StorageScanner.Spot spot, double dist, String shortLabel, String dir, String coords, int rgb) {}
+    private final class TypeCfg {
+        final BoolSetting enabled;
+        final ColorSetting color;
+        final BoolSetting tracers;
+
+        TypeCfg(String label, boolean defaultOn, int defaultRgb) {
+            this.enabled = add(new BoolSetting(label, defaultOn));
+            this.color = add(new ColorSetting(label + " Color", 0xFF000000 | defaultRgb));
+            this.tracers = add(new BoolSetting(label + " Tracers", true));
+        }
+    }
+
+    private record CachedSpot(StorageScanner.Spot spot, double dist, String shortLabel, String dir, String coords, int rgb, boolean tracerOn) {}
     private record HudCount(String label, int count, int rgb) {}
 
     private volatile List<CachedSpot> renderCache = List.of();
@@ -68,24 +72,27 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
     private double lastSortX = Double.NaN, lastSortY = Double.NaN, lastSortZ = Double.NaN;
 
     public StorageFinderModule() {
-        super("Storage ESP", "Highlights chests, barrels, shulkers, ender chests and more with custom colors and labels.",
+        super("Storage ESP", "Highlights storage blocks with per-type colors, tracers, and labels.",
                 Category.BASE_FINDING, false, "Top Right", 4, 180);
     }
 
-    private boolean isKindEnabled(StorageScanner.Kind k) {
+    private TypeCfg cfgFor(StorageScanner.Kind k) {
         return switch (k.ordinal()) {
-            case 0 -> showChests.get();
-            case 1 -> showBarrels.get();
-            case 2 -> showEnder.get();
-            case 3 -> showShulkers.get();
-            case 4 -> showUtility.get();
-            default -> showOther.get();
+            case 0 -> chests;
+            case 1 -> barrels;
+            case 2 -> ender;
+            case 3 -> shulkers;
+            case 4 -> utility;
+            default -> other;
         };
     }
 
-    private static int colorFor(StorageScanner.Kind kind) {
-        int ord = kind.ordinal();
-        return ord >= 0 && ord < KIND_COLORS.length ? KIND_COLORS[ord] : (Theme.ELECTRIC & 0xFFFFFF);
+    private boolean isKindEnabled(StorageScanner.Kind k) {
+        return cfgFor(k).enabled.get();
+    }
+
+    private int colorFor(StorageScanner.Kind kind) {
+        return cfgFor(kind).color.rgb() & 0xFFFFFF;
     }
 
     private static double sq(double v) { return v * v; }
@@ -140,15 +147,16 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
 
         for (int i = 0; i < limit; i++) {
             StorageScanner.Spot s = filtered.get(i);
+            TypeCfg cfg = cfgFor(s.kind());
             double dx = s.x() + 0.5 - px;
             double dy = s.y() + 0.5 - py;
             double dz = s.z() + 0.5 - pz;
             double d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-            int rgb = byType.get() ? colorFor(s.kind()) : style.color.rgb();
+            int rgb = byType.get() ? (cfg.color.rgb() & 0xFFFFFF) : style.color.rgb();
             String shortLabel = s.kind().label.split(" ")[0];
             String dir = BaseFinder.compass(dx, dz) + " " + BaseFinder.fmtDist(Math.sqrt(dx * dx + dz * dz));
             String coords = s.x() + ", " + s.y() + ", " + s.z();
-            CachedSpot cs = new CachedSpot(s, d, shortLabel, dir, coords, rgb);
+            CachedSpot cs = new CachedSpot(s, d, shortLabel, dir, coords, rgb, cfg.tracers.get());
             if (i < maxRender) nextRender.add(cs);
             if (i < maxHud) nextHud.add(cs);
         }
@@ -225,7 +233,7 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             if (doFill || doOutline) {
                 o.blockEsp(s.x(), s.y(), s.z(), doFill, doOutline, fillCol, outlineCol, lineW);
             }
-            if (doTracer) {
+            if (doTracer && cs.tracerOn) {
                 o.tracer(origin, s.x() + 0.5, s.y() + 0.5, s.z() + 0.5, Theme.alpha(base, alpha * 0.65f), lineW);
             }
             if (doLabels && cs.dist <= lblD) {
