@@ -5,7 +5,6 @@ import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.minecraft.client.render.entity.model.BipedEntityModel;
 import net.minecraft.client.render.entity.state.PlayerEntityRenderState;
-import net.minecraft.util.Arm;
 import net.minecraft.util.math.MathHelper;
 
 @Environment(EnvType.CLIENT)
@@ -22,7 +21,7 @@ final class CharacterJoints {
    }
 
    static float angle(PlayerEntityRenderState state, Bone bone, float swing) {
-      float fade = !state.gliding && !state.isSwimming ? 1.0F - state.crawlingAnimationProgress * 0.8F : 0.0F;
+      float fade = !state.gliding && !state.isSwimming ? 1.0F : 0.0F;
       if (fade <= 0.0F) {
          return 0.0F;
       } else if (bone.leg()) {
@@ -33,10 +32,6 @@ final class CharacterJoints {
    }
 
    private static float knee(PlayerEntityRenderState state, Bone bone) {
-      if (state.isCrawling) {
-         return CharacterModule.seat(state);
-      }
-
       float speed = Math.min(1.0F, state.limbSwingAmplitude / state.baseScale);
       float phase = state.limbSwingAnimationProgress * 0.6662F + (bone == Bone.LEFT_LEG ? (float) Math.PI : 0.0F);
       float flex = speed * (0.1F + 0.85F * Math.max(0.0F, MathHelper.sin(phase)));
@@ -72,8 +67,7 @@ final class CharacterJoints {
          flex += 0.2F;
       }
 
-      Arm arm = right ? Arm.RIGHT : Arm.LEFT;
-      if (state.handSwingProgress > 0.0F && state.preferredHand == arm) {
+      if (state.handSwingProgress > 0.0F) {
          flex += 0.6F * MathHelper.sin(state.handSwingProgress * (float) Math.PI);
       }
 
