@@ -6,46 +6,35 @@ import com.jernclient.core.Category;
 import com.jernclient.gui.Gfx;
 import com.jernclient.gui.Theme;
 import com.jernclient.hud.HudModule;
-import com.jernclient.render.EspStyle;
 import com.jernclient.render.Gate;
 import com.jernclient.render.HudOverlay;
-import com.jernclient.render.Overlay3D;
 import com.jernclient.setting.BoolSetting;
 import com.jernclient.setting.ColorSetting;
 import com.jernclient.setting.NumberSetting;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
+import net.minecraft.entity.Entity;
+import net.minecraft.util.math.Vec3d;
 
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
-/** Low-lag Storage ESP combining Crimson's fast 2D markers/200-cap with optional Anubis 3D glow boxes. */
+/** Zero-lag Storage ESP: zero allocations per frame, chunk-gated scanning, smooth rotated tracers. */
 public final class StorageFinderModule extends HudModule implements HudOverlay {
-    // Performance & general settings
+    private static final double NEAR = 0.08;
+
     private final BoolSetting showHud = add(new BoolSetting("Show in HUD", true));
-    private final BoolSetting fast2d = add(new BoolSetting("Fast 2D markers", true));
     private final NumberSetting radius = add(new NumberSetting("Radius (chunks)", 6, 1, 12, 1));
-    private final NumberSetting maxDistance = add(new NumberSetting("Render distance", 256, 16, 256, 8));
-    private final NumberSetting maxDrawn = add(new NumberSetting("Max drawn", 200, 20, 500, 10));
-    private final NumberSetting scanTicks = add(new NumberSetting("Scan delay (ticks)", 20, 5, 60, 5));
+    private final NumberSetting maxDistance = add(new NumberSetting("Render distance", 192, 16, 256, 8));
+    private final NumberSetting maxDrawn = add(new NumberSetting("Max drawn", 150, 20, 400, 10));
     private final NumberSetting maxEntries = add(new NumberSetting("HUD entries", 5, 0, 10, 1));
+    private final BoolSetting tracers = add(new BoolSetting("Tracers", true));
+    private final NumberSetting tracerWidth = add(new NumberSetting("Tracer width", 1, 1, 3, 1));
+    private final BoolSetting showLabels = add(new BoolSetting("Show labels", false));
+    private final NumberSetting labelDist = add(new NumberSetting("Label distance", 16, 8, 64, 4));
+    private final NumberSetting markerSize = add(new NumberSetting("Marker size", 3, 1, 6, 1));
 
-    // Visual settings (used when Fast 2D markers is OFF or for labels/fading)
-    private final BoolSetting boxFill = add(new BoolSetting("Box ESP fill", false));
-    private final BoolSetting glow = add(new BoolSetting("Glow halo", false));
-    private final BoolSetting revealAnim = add(new BoolSetting("Reveal animation", false));
-    private final NumberSetting fillAlpha = add(new NumberSetting("Fill alpha", 0.2, 0.0, 1.0, 0.05));
-    private final NumberSetting boxSize = add(new NumberSetting("Box size", 1.0, 0.1, 1.5, 0.1));
-    private final BoolSetting showLabels = add(new BoolSetting("Show type labels", true));
-    private final NumberSetting labelDist = add(new NumberSetting("Label distance", 24, 8, 96, 4));
-    private final BoolSetting byType = add(new BoolSetting("Color by type", true));
-    private final BoolSetting distFade = add(new BoolSetting("Distance fade", true));
-    private final BoolSetting pulseNearest = add(new BoolSetting("Pulse nearest", false));
-
-    // Per-type toggles, colors (Crimson/Anubis palette), and per-type tracers
     private final TypeCfg chests   = new TypeCfg("Chests",              true,  0xFFAA00);
     private final TypeCfg barrels  = new TypeCfg("Trapped / Barrels",   true,  0xAA6E3C);
     private final TypeCfg ender    = new TypeCfg("Ender Chests",        true,  0x28DCBE);
@@ -53,38 +42,33 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
     private final TypeCfg utility  = new TypeCfg("Furnaces / Hoppers",  false, 0xA0A0A0);
     private final TypeCfg other    = new TypeCfg("Other storage",       true,  0x8A7E66);
 
-    private final EspStyle style = new EspStyle(this, Theme.ELECTRIC & 0xFFFFFF);
-
-    private static final double REVEAL_NANOS = 380_000_000.0;
-    private final Map<Long, Long> firstSeen = new HashMap<>();
-
     private final class TypeCfg {
         final BoolSetting enabled;
         final ColorSetting color;
-        final BoolSetting tracers;
 
         TypeCfg(String label, boolean defaultOn, int defaultRgb) {
             this.enabled = add(new BoolSetting(label, defaultOn));
             this.color = add(new ColorSetting(label + " Color", 0xFF000000 | defaultRgb));
-            this.tracers = add(new BoolSetting(label + " Tracers", false));
         }
     }
 
-    private record CachedSpot(StorageScanner.Spot spot, double dist, String shortLabel, String dir, String coords, int rgb, boolean tracerOn) {}
+    private record CachedSpot(StorageScanner.Spot spot, double cx, double cy, double cz, double dist, String shortLabel, String dir, String coords, int argb) {}
     private record HudCount(String label, int count, int rgb) {}
 
-    private volatile List<CachedSpot> renderCache = List.of();
+    private volatile CachedSpot[] renderArr = new CachedSpot[0];
     private volatile List<HudCount> countCache = List.of();
     private volatile List<CachedSpot> hudEntryCache = List.of();
     private volatile int cachedHudW = 110;
     private volatile int cachedHudH = 24;
     private volatile boolean gateOk = false;
 
-    private int tickCounter;
+    private int lastChunkX = Integer.MIN_VALUE;
+    private int lastChunkZ = Integer.MIN_VALUE;
     private double lastSortX = Double.NaN, lastSortY = Double.NaN, lastSortZ = Double.NaN;
+    private int tickCounter;
 
     public StorageFinderModule() {
-        super("Storage ESP", "Zero-lag storage ESP with fast 2D markers and optional 3D glow boxes.",
+        super("Storage ESP", "Zero-lag storage ESP with inline projection and smooth tracers.",
                 Category.BASE_FINDING, false, "Top Right", 4, 180);
     }
 
@@ -99,37 +83,32 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         };
     }
 
-    private boolean isKindEnabled(StorageScanner.Kind k) {
-        return cfgFor(k).enabled.get();
-    }
-
-    private int colorFor(StorageScanner.Kind kind) {
-        return cfgFor(kind).color.rgb() & 0xFFFFFF;
-    }
-
     private static double sq(double v) { return v * v; }
 
     @Override
     public void onTick(MinecraftClient mc) {
         gateOk = Gate.ok(mc);
         if (!gateOk || mc.player == null) {
-            renderCache = List.of();
+            renderArr = new CachedSpot[0];
             countCache = List.of();
             hudEntryCache = List.of();
-            firstSeen.clear();
             return;
         }
 
-        int delay = Math.max(5, scanTicks.intValue());
+        int cx = mc.player.getChunkPos().x;
+        int cz = mc.player.getChunkPos().z;
         boolean scanned = false;
-        if (tickCounter++ % delay == 0) {
+
+        if (cx != lastChunkX || cz != lastChunkZ || (tickCounter++ % 40 == 0)) {
+            lastChunkX = cx;
+            lastChunkZ = cz;
             StorageScanner.update(mc, radius.intValue());
             scanned = true;
         }
 
         double px = mc.player.getX(), py = mc.player.getY(), pz = mc.player.getZ();
         double movedSq = Double.isNaN(lastSortX) ? 999.0 : sq(px - lastSortX) + sq(py - lastSortY) + sq(pz - lastSortZ);
-        if (scanned || movedSq > 9.0) { // Only re-sort after moving 3+ blocks
+        if (scanned || movedSq > 25.0) {
             lastSortX = px;
             lastSortY = py;
             lastSortZ = pz;
@@ -142,9 +121,10 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         double maxD = maxDistance.get();
         double maxDSq = maxD * maxD;
 
-        List<StorageScanner.Spot> filtered = new ArrayList<>();
-        for (StorageScanner.Spot s : raw) {
-            if (!isKindEnabled(s.kind())) continue;
+        List<StorageScanner.Spot> filtered = new ArrayList<>(raw.size());
+        for (int i = 0; i < raw.size(); i++) {
+            StorageScanner.Spot s = raw.get(i);
+            if (!cfgFor(s.kind()).enabled.get()) continue;
             if (sq(s.x() + 0.5 - px) + sq(s.y() + 0.5 - py) + sq(s.z() + 0.5 - pz) <= maxDSq) {
                 filtered.add(s);
             }
@@ -156,31 +136,33 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         int maxHud = Math.max(0, maxEntries.intValue());
         int limit = Math.min(Math.max(maxRender, maxHud), filtered.size());
 
-        List<CachedSpot> nextRender = new ArrayList<>(Math.min(maxRender, limit));
+        CachedSpot[] nextRender = new CachedSpot[Math.min(maxRender, limit)];
         List<CachedSpot> nextHud = new ArrayList<>(Math.min(maxHud, limit));
 
         for (int i = 0; i < limit; i++) {
             StorageScanner.Spot s = filtered.get(i);
             TypeCfg cfg = cfgFor(s.kind());
-            double dx = s.x() + 0.5 - px;
-            double dy = s.y() + 0.5 - py;
-            double dz = s.z() + 0.5 - pz;
+            double sx = s.x() + 0.5;
+            double sy = s.y() + 0.5;
+            double sz = s.z() + 0.5;
+            double dx = sx - px, dy = sy - py, dz = sz - pz;
             double d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-            int rgb = byType.get() ? (cfg.color.rgb() & 0xFFFFFF) : style.color.rgb();
+            int argb = 0xFF000000 | (cfg.color.rgb() & 0xFFFFFF);
             String shortLabel = s.kind().label.split(" ")[0];
             String dir = BaseFinder.compass(dx, dz) + " " + BaseFinder.fmtDist(Math.sqrt(dx * dx + dz * dz));
             String coords = s.x() + ", " + s.y() + ", " + s.z();
-            CachedSpot cs = new CachedSpot(s, d, shortLabel, dir, coords, rgb, cfg.tracers.get());
-            if (i < maxRender) nextRender.add(cs);
+            CachedSpot cs = new CachedSpot(s, sx, sy, sz, d, shortLabel, dir, coords, argb);
+            if (i < maxRender) nextRender[i] = cs;
             if (i < maxHud) nextHud.add(cs);
         }
 
         List<HudCount> nextCounts = new ArrayList<>();
         for (StorageScanner.Kind k : StorageScanner.Kind.values()) {
-            if (!isKindEnabled(k)) continue;
+            TypeCfg cfg = cfgFor(k);
+            if (!cfg.enabled.get()) continue;
             int c = StorageScanner.count(k);
             if (c > 0) {
-                nextCounts.add(new HudCount(k.label, c, byType.get() ? colorFor(k) : style.color.rgb()));
+                nextCounts.add(new HudCount(k.label, c, cfg.color.rgb() & 0xFFFFFF));
             }
         }
 
@@ -200,7 +182,7 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             }
         }
 
-        renderCache = nextRender;
+        renderArr = nextRender;
         countCache = nextCounts;
         hudEntryCache = nextHud;
         cachedHudW = w;
@@ -210,90 +192,68 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
     @Override
     public void renderOverlay(DrawContext ctx, MinecraftClient mc, float tickDelta) {
         if (!gateOk) return;
-        boolean doFast = fast2d.get();
-        boolean doFill = boxFill.get();
-        boolean doOutline = style.outline.get();
-        boolean doTracer = style.tracer.get();
-        boolean doLabels = showLabels.get();
-        if (!doFast && !doFill && !doOutline && !doTracer && !doLabels) return;
+        CachedSpot[] arr = renderArr;
+        if (arr.length == 0) return;
 
-        List<CachedSpot> list = renderCache;
-        if (list.isEmpty()) return;
+        Entity cam = mc.getCameraEntity();
+        if (cam == null) return;
 
-        Overlay3D o = Overlay3D.begin(ctx, mc, tickDelta);
-        if (o == null) return;
+        Vec3d pos = cam.getCameraPosVec(tickDelta);
+        double cx = pos.x, cy = pos.y, cz = pos.z;
 
-        String origin = style.origin.get();
-        int lineW = style.width.intValue();
+        double yaw = Math.toRadians(cam.getYaw(tickDelta));
+        double pitch = Math.toRadians(cam.getPitch(tickDelta));
+        double sinY = Math.sin(yaw), cosY = Math.cos(yaw);
+        double sinP = Math.sin(pitch), cosP = Math.cos(pitch);
+
+        double fx = -sinY * cosP, fy = -sinP, fz = cosY * cosP;
+        double rx = -cosY, rz = -sinY;
+        double ux = -rz * fy, uy = rz * fx - rx * fz, uz = rx * fy;
+
+        int w = mc.getWindow().getScaledWidth();
+        int h = mc.getWindow().getScaledHeight();
+        double halfW = w * 0.5;
+        double halfH = h * 0.5;
+        double tanHalf = Math.tan(Math.toRadians(mc.options.getFov().getValue()) * 0.5);
+        double invTanHalf = 1.0 / tanHalf;
+        double invTanHalfAspect = 1.0 / (tanHalf * (w / (double) h));
+
+        boolean doTracers = tracers.get();
+        float tWidth = tracerWidth.get().floatValue();
+        boolean labels = showLabels.get();
         double lblD = labelDist.get();
-        boolean fade = distFade.get();
-        boolean pulse = pulseNearest.get();
-        boolean doGlow = glow.get();
-        boolean doReveal = revealAnim.get();
-        float fAlpha = fillAlpha.get().floatValue();
-        float bSize = boxSize.get().floatValue();
-        long now = (doReveal || pulse) ? System.nanoTime() : 0L;
-        float pulseWave = pulse ? (float) (0.78 + 0.22 * Math.sin(now / 220_000_000.0)) : 1.0f;
+        int ms = markerSize.intValue();
+        int ms2 = ms * 2;
 
-        int cap = Math.min(list.size(), maxDrawn.intValue());
-        for (int i = 0; i < cap; i++) {
-            CachedSpot cs = list.get(i);
-            StorageScanner.Spot s = cs.spot;
+        for (int i = 0; i < arr.length; i++) {
+            CachedSpot cs = arr[i];
+            double dx = cs.cx - cx;
+            double dy = cs.cy - cy;
+            double dz = cs.cz - cz;
 
-            float alpha = 1.0f;
-            if (fade && cs.dist > 64.0) {
-                float tDist = (float) Math.min(1.0, (cs.dist - 64.0) / 192.0);
-                alpha = 1.0f - 0.55f * tDist * tDist;
-            }
-            if (i == 0 && pulse) alpha = Math.min(1.0f, alpha * pulseWave);
-            if (alpha < 0.02f) continue;
+            double pz = dx * fx + dy * fy + dz * fz;
+            if (pz <= NEAR) continue;
 
-            int base = 0xFF000000 | cs.rgb;
-            int outlineCol = Theme.alpha(base, alpha);
+            double px = dx * rx + dz * rz;
+            double py = dx * ux + dy * uy + dz * uz;
 
-            if (doFast) {
-                double[] p = o.project(s.x() + 0.5, s.y() + 0.5, s.z() + 0.5);
-                if (p[2] > 0.08 && p[0] >= -8 && p[0] <= o.w + 8 && p[1] >= -8 && p[1] <= o.h + 8) {
-                    int px = (int) Math.round(p[0]);
-                    int py = (int) Math.round(p[1]);
-                    Gfx.rect(ctx, px - 3, py - 3, 6, 1, outlineCol);
-                    Gfx.rect(ctx, px - 3, py + 2, 6, 1, outlineCol);
-                    Gfx.rect(ctx, px - 3, py - 2, 1, 4, outlineCol);
-                    Gfx.rect(ctx, px + 2, py - 2, 1, 4, outlineCol);
-                    if (doLabels && cs.dist <= lblD) {
-                        o.label(cs.shortLabel + " " + (int) cs.dist + "m", s.x() + 0.5, s.y() + 0.9, s.z() + 0.5, base, alpha);
-                    }
-                }
-                if (doTracer && cs.tracerOn) {
-                    o.tracer(origin, s.x() + 0.5, s.y() + 0.5, s.z() + 0.5, Theme.alpha(base, alpha * 0.65f), lineW);
-                }
-                continue;
+            int sx = (int) ((px / pz * invTanHalfAspect * 0.5 + 0.5) * w);
+            int sy = (int) ((0.5 - py / pz * invTanHalf * 0.5) * h);
+            if (sx < -6 || sx > w + 6 || sy < -6 || sy > h + 6) continue;
+
+            int col = cs.argb;
+
+            if (doTracers) {
+                Gfx.smoothLine(ctx, halfW, halfH, sx, sy, Theme.alpha(col, 0.7f), tWidth);
             }
 
-            float scale = bSize;
-            if (doReveal) {
-                long key = (((long) s.x() & 0x3FFFFFFL) << 38) | (((long) s.z() & 0x3FFFFFFL) << 12) | ((long) s.y() & 0xFFFL);
-                long born = firstSeen.computeIfAbsent(key, k -> now);
-                float t = Math.min(1.0f, (float) (now - born) / (float) REVEAL_NANOS);
-                float inv = 1.0f - t;
-                alpha *= 1.0f - inv * inv * inv;
-                if (t < 1.0f) {
-                    float u = t - 1.0f;
-                    float back = 1.0f + 2.70158f * u * u * u + 1.70158f * u * u;
-                    scale *= 0.55f + 0.45f * back;
-                }
-                outlineCol = Theme.alpha(base, alpha);
-            }
+            Gfx.rect(ctx, sx - ms, sy - ms, ms2, 1, col);
+            Gfx.rect(ctx, sx - ms, sy + ms - 1, ms2, 1, col);
+            Gfx.rect(ctx, sx - ms, sy - ms + 1, 1, ms2 - 2, col);
+            Gfx.rect(ctx, sx + ms - 1, sy - ms + 1, 1, ms2 - 2, col);
 
-            int fillCol = fAlpha > 0.0f ? Theme.alpha(base, alpha * fAlpha) : 0;
-            if (doFill || doOutline) {
-                o.blockEsp(s.x(), s.y(), s.z(), doFill && fAlpha > 0.0f, doOutline, doGlow, scale, fillCol, outlineCol, lineW);
-            }
-            if (doTracer && cs.tracerOn) {
-                o.tracer(origin, s.x() + 0.5, s.y() + 0.5, s.z() + 0.5, Theme.alpha(base, alpha * 0.65f), lineW);
-            }
-            if (doLabels && cs.dist <= lblD) {
-                o.label(cs.shortLabel, s.x() + 0.5, s.y() + 1.25, s.z() + 0.5, base, alpha);
+            if (labels && cs.dist <= lblD) {
+                Gfx.text(ctx, cs.shortLabel, sx + ms + 3, sy - 4, col);
             }
         }
     }
@@ -340,7 +300,7 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             Gfx.rect(ctx, x + 8, ly + 2, w - 16, 1, Theme.alpha(Theme.BORDER, 0.65f));
             ly += 7;
             for (CachedSpot cs : entries) {
-                int dotCol = 0xFF000000 | cs.rgb;
+                int dotCol = cs.argb;
                 Gfx.roundRect(ctx, x + 8, ly + 2, 3, 3, 1, dotCol);
                 Gfx.text(ctx, cs.shortLabel + "  " + cs.dir, x + 14, ly, Theme.alpha(0xFFFFFFFF, 0.92f));
                 Gfx.textRight(ctx, cs.coords, x + w - 8, ly, Theme.alpha(0xFFB8C7D9, 0.65f));
