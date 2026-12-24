@@ -16,6 +16,7 @@ import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.texture.NativeImage;
 import net.minecraft.client.texture.NativeImageBackedTexture;
 import net.minecraft.text.Style;
+import net.minecraft.text.StyleSpriteSource;
 import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
 
@@ -44,7 +45,7 @@ import java.util.regex.Pattern;
 /** Shows the currently playing song, album art, progress, and synced lyrics (Classic or Floating style). */
 public final class MusicHudModule extends Module implements HudOverlay {
     private static final Style LYRICS_STYLE =
-            Style.EMPTY.withFont(Identifier.of("jernclient", "lyrics_bold"));
+            Style.EMPTY.withFont(new StyleSpriteSource.Font(Identifier.of("jernclient", "lyrics_bold")));
 
     private final ModeSetting style = add(new ModeSetting("Style", "Floating", "Classic", "Floating"));
     private final NumberSetting posX = add(new NumberSetting("X", 14, 0, 1000, 2));
