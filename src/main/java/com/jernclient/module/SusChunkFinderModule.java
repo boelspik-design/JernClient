@@ -25,8 +25,9 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
     public final NumberSetting minScore = add(new NumberSetting("Min Score", 15, 5, 100, 1));
     public final NumberSetting maxRange = add(new NumberSetting("Range (chunks)", 8, 2, 16, 1));
     private final ColorSetting color = add(new ColorSetting("Color", 0xFFFF3333));
-    private final NumberSetting fillOpacity = add(new NumberSetting("Fill Opacity", 25, 0, 80, 5));
+    private final NumberSetting fillOpacity = add(new NumberSetting("Fill Opacity", 20, 0, 80, 5));
     private final NumberSetting cornerRadius = add(new NumberSetting("Corner Radius", 2.0, 0.0, 4.0, 0.5));
+    private final BoolSetting toBedrock = add(new BoolSetting("To Bedrock", true));
     private final BoolSetting showLabels = add(new BoolSetting("Labels", true));
     private final BoolSetting showTracers = add(new BoolSetting("Tracers", false));
 
@@ -109,12 +110,10 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         return score;
     }
 
-    /** Draws a smooth rounded-corner chunk border and soft translucent floor fill. */
-    private void drawRoundedChunk(Overlay3D o, DrawContext ctx, double x0, double z0, double x1, double z1,
-                                  double y, double r, int lineCol, int glowCol, int fillCol) {
-        int segs = 8; // segments per rounded corner for smooth curves
+    private void drawRoundedRing(Overlay3D o, DrawContext ctx, double x0, double z0, double x1, double z1,
+                                 double y, double r, int lineCol, int glowCol, int fillCol) {
+        int segs = 8;
 
-        // Soft translucent fill using screen-space bounding box of the chunk footprint
         if ((fillCol >>> 24) > 0) {
             double[] p0 = o.project(x0, y, z0);
             double[] p1 = o.project(x1, y, z0);
@@ -136,18 +135,15 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             }
         }
 
-        // Straight edges between the rounded corners
-        // Outer glow pass + crisp inner line pass
         drawEdgePair(o, x0 + r, y, z0, x1 - r, y, z0, glowCol, lineCol);
         drawEdgePair(o, x1, y, z0 + r, x1, y, z1 - r, glowCol, lineCol);
         drawEdgePair(o, x1 - r, y, z1, x0 + r, y, z1, glowCol, lineCol);
         drawEdgePair(o, x0, y, z1 - r, x0, y, z0 + r, glowCol, lineCol);
 
-        // 4 smooth quarter-circle corners
-        drawArc(o, x0 + r, z0 + r, y, r, Math.PI, Math.PI * 1.5, segs, glowCol, lineCol);       // NW
-        drawArc(o, x1 - r, z0 + r, y, r, Math.PI * 1.5, Math.PI * 2.0, segs, glowCol, lineCol); // NE
-        drawArc(o, x1 - r, z1 - r, y, r, 0.0, Math.PI * 0.5, segs, glowCol, lineCol);           // SE
-        drawArc(o, x0 + r, z1 - r, y, r, Math.PI * 0.5, Math.PI, segs, glowCol, lineCol);       // SW
+        drawArc(o, x0 + r, z0 + r, y, r, Math.PI, Math.PI * 1.5, segs, glowCol, lineCol);
+        drawArc(o, x1 - r, z0 + r, y, r, Math.PI * 1.5, Math.PI * 2.0, segs, glowCol, lineCol);
+        drawArc(o, x1 - r, z1 - r, y, r, 0.0, Math.PI * 0.5, segs, glowCol, lineCol);
+        drawArc(o, x0 + r, z1 - r, y, r, Math.PI * 0.5, Math.PI, segs, glowCol, lineCol);
     }
 
     private void drawEdgePair(Overlay3D o, double x0, double y0, double z0, double x1, double y1, double z1,
@@ -184,7 +180,10 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         float fillAlpha = fillOpacity.get().floatValue() / 100.0f;
         int fillCol = Theme.alpha(lineCol, fillAlpha);
         double r = Math.min(cornerRadius.get(), 4.0);
-        double y = Math.floor(mc.player.getY());
+
+        double topY = Math.floor(mc.player.getY());
+        double bottomY = -64.0;
+        boolean fullDepth = toBedrock.get() && topY > bottomY;
 
         for (Map.Entry<ChunkPos, Integer> entry : susChunks.entrySet()) {
             ChunkPos cp = entry.getKey();
@@ -196,13 +195,26 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             double cx = cp.getStartX() + 8.0;
             double cz = cp.getStartZ() + 8.0;
 
-            drawRoundedChunk(o, ctx, x0, z0, x1, z1, y, r, lineCol, glowCol, fillCol);
+            // Top rounded ring at player height
+            drawRoundedRing(o, ctx, x0, z0, x1, z1, topY, r, lineCol, glowCol, fillCol);
+
+            if (fullDepth) {
+                // Bottom rounded ring at bedrock (Y = -64)
+                drawRoundedRing(o, ctx, x0, z0, x1, z1, bottomY, r, lineCol, glowCol, fillCol);
+
+                // Vertical corner pillars connecting top ring down to bedrock
+                double d = r * (1.0 - 0.7071); // sits smoothly on the rounded corner arc
+                drawEdgePair(o, x0 + d, topY, z0 + d, x0 + d, bottomY, z0 + d, glowCol, lineCol);
+                drawEdgePair(o, x1 - d, topY, z0 + d, x1 - d, bottomY, z0 + d, glowCol, lineCol);
+                drawEdgePair(o, x1 - d, topY, z1 - d, x1 - d, bottomY, z1 - d, glowCol, lineCol);
+                drawEdgePair(o, x0 + d, topY, z1 - d, x0 + d, bottomY, z1 - d, glowCol, lineCol);
+            }
 
             if (showTracers.get()) {
-                o.tracer("Center", cx, y, cz, Theme.alpha(lineCol, 0.55f), 1);
+                o.tracer("Center", cx, topY, cz, Theme.alpha(lineCol, 0.55f), 1);
             }
             if (showLabels.get()) {
-                o.label("SUS " + score, cx, y + 1.5, cz, lineCol, 1.0f);
+                o.label("SUS " + score, cx, topY + 1.5, cz, lineCol, 1.0f);
             }
         }
     }
