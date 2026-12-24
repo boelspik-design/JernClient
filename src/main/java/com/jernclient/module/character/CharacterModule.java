@@ -4,17 +4,26 @@ import com.jernclient.core.Category;
 import com.jernclient.core.Module;
 import com.jernclient.module.FreecamModule;
 import com.jernclient.module.character.kit.CharacterDesign;
+import com.jernclient.module.character.kit.CharacterModel;
 import com.jernclient.setting.BoolSetting;
 import java.lang.ref.WeakReference;
 import java.util.List;
+import java.util.WeakHashMap;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.AbstractClientPlayerEntity;
+import net.minecraft.client.render.entity.feature.FeatureRenderer;
+import net.minecraft.client.render.entity.state.EntityRenderState;
+import net.minecraft.client.render.entity.state.LivingEntityRenderState;
+import net.minecraft.client.render.entity.state.PlayerEntityRenderState;
 import net.minecraft.client.world.ClientWorld;
+import net.minecraft.util.Identifier;
 
 @Environment(EnvType.CLIENT)
 public final class CharacterModule extends Module {
    private static volatile CharacterModule active;
+   private static final WeakHashMap<CharacterDesign, WornCharacter> WORN_CACHE = new WeakHashMap<>();
 
    private final BoolSetting friends = add(new BoolSetting("On Friends", false));
    private final BoolSetting heldItems = add(new BoolSetting("Held Items", false));
@@ -63,5 +72,72 @@ public final class CharacterModule extends Module {
 
    public static boolean isFreecamActive() {
       return FreecamModule.active != null;
+   }
+
+   static void extract(AbstractClientPlayerEntity entity, PlayerEntityRenderState state) {
+      if (!(state instanceof CharacterHolder holder)) {
+         return;
+      }
+      if (!isActive() || isFreecamActive()) {
+         holder.jernclient$setCharacter(null);
+         holder.jernclient$setSeat(0.0F);
+         return;
+      }
+      MinecraftClient mc = MinecraftClient.getInstance();
+      boolean isSelf = mc.player != null && entity == mc.player;
+      if (!isSelf && !active.showsOnFriends()) {
+         holder.jernclient$setCharacter(null);
+         holder.jernclient$setSeat(0.0F);
+         return;
+      }
+      WornCharacter worn = wornFor(active.selectedDesign());
+      holder.jernclient$setCharacter(worn);
+      holder.jernclient$setSeat(entity.hasVehicle() ? CharacterJoints.SADDLE_KNEE : CharacterJoints.SEAT_KNEE);
+   }
+
+   static WornCharacter worn(PlayerEntityRenderState state) {
+      if (!isActive() || isFreecamActive()) {
+         return null;
+      }
+      if (state instanceof CharacterHolder holder) {
+         return holder.jernclient$character();
+      }
+      return wornFor(active.selectedDesign());
+   }
+
+   static WornCharacter firstPerson() {
+      if (!isActive() || isFreecamActive() || !active.showsHeldItems()) {
+         return null;
+      }
+      return wornFor(active.selectedDesign());
+   }
+
+   static float seat(PlayerEntityRenderState state) {
+      if (state instanceof CharacterHolder holder && holder.jernclient$seat() != 0.0F) {
+         return holder.jernclient$seat();
+      }
+      return CharacterJoints.SEAT_KNEE;
+   }
+
+   public static boolean hidesModel(LivingEntityRenderState state) {
+      return state instanceof PlayerEntityRenderState playerState && worn(playerState) != null;
+   }
+
+   public static boolean hidesLayer(FeatureRenderer<?, ?> layer, EntityRenderState state) {
+      if (layer instanceof CharacterLayer) {
+         return false;
+      }
+      return state instanceof PlayerEntityRenderState playerState && worn(playerState) != null;
+   }
+
+   private static WornCharacter wornFor(CharacterDesign design) {
+      if (design == null) {
+         return null;
+      }
+      return WORN_CACHE.computeIfAbsent(design, d -> {
+         CharacterModel model = d.model();
+         Identifier texture = d.texture();
+         return (model != null && texture != null) ? new WornCharacter(model, texture) : null;
+      });
    }
 }
