@@ -8,6 +8,7 @@ import net.minecraft.client.render.entity.LivingEntityRenderer;
 import net.minecraft.client.render.entity.PlayerEntityRenderer;
 import net.minecraft.client.render.entity.model.PlayerEntityModel;
 import net.minecraft.client.render.entity.state.PlayerEntityRenderState;
+import net.minecraft.entity.PlayerLikeEntity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -25,7 +26,9 @@ public abstract class PlayerEntityRendererMixin extends LivingEntityRenderer<Abs
    }
 
    @Inject(method = "updateRenderState", at = @At("TAIL"))
-   private void jernclient$extractCharacter(AbstractClientPlayerEntity entity, PlayerEntityRenderState state, float tickDelta, CallbackInfo ci) {
-      CharacterModule.extract(entity, state);
+   private void jernclient$extractCharacter(PlayerLikeEntity entity, PlayerEntityRenderState state, float tickDelta, CallbackInfo ci) {
+      if (entity instanceof AbstractClientPlayerEntity player) {
+         CharacterModule.extract(player, state);
+      }
    }
 }
