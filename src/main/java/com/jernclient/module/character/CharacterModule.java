@@ -8,6 +8,7 @@ import com.jernclient.module.character.kit.CharacterDesign;
 import com.jernclient.module.character.kit.CharacterModel;
 import com.jernclient.module.character.kit.Detail;
 import com.jernclient.setting.BoolSetting;
+import com.jernclient.setting.ModeSetting;
 import java.lang.ref.WeakReference;
 import java.util.List;
 import java.util.WeakHashMap;
@@ -29,6 +30,7 @@ public final class CharacterModule extends Module {
    private static volatile CharacterModule active;
    private static final WeakHashMap<CharacterDesign, WornCharacter> WORN_CACHE = new WeakHashMap<>();
 
+   private final ModeSetting character = add(new ModeSetting("Character", "TungTungSahur", "TungTungSahur", "Tralalero"));
    private final BoolSetting friends = add(new BoolSetting("On Friends", false));
    private final BoolSetting heldItems = add(new BoolSetting("Held Items", false));
    private WeakReference<ClientWorld> level = new WeakReference<>(null);
@@ -59,7 +61,16 @@ public final class CharacterModule extends Module {
 
    public CharacterDesign selectedDesign() {
       List<CharacterDesign> all = CharacterCatalog.all();
-      return all.isEmpty() ? null : all.get(0);
+      if (all.isEmpty()) {
+         return null;
+      }
+      String picked = character.get();
+      for (CharacterDesign d : all) {
+         if (d.name().equalsIgnoreCase(picked) || d.id().equalsIgnoreCase(picked)) {
+            return d;
+         }
+      }
+      return all.get(0);
    }
 
    public boolean showsOnFriends() {
@@ -155,9 +166,7 @@ public final class CharacterModule extends Module {
       for (int y = 0; y < h; y++) {
          int row = y * w;
          for (int x = 0; x < w; x++) {
-            int c = px[row + x];
-            int argb = (c & 0xFF00FF00) | ((c & 0x00FF0000) >> 16) | ((c & 0x000000FF) << 16);
-            image.setColorArgb(x, y, argb);
+            image.setColorArgb(x, y, px[row + x]);
          }
       }
 
