@@ -40,6 +40,8 @@ public final class FreecamModule extends Module implements HudOverlay {
 
     private OtherClientPlayerEntity cam;
     private float savedYaw, savedPitch;
+    private float camYaw, camPitch;
+    private float lastPlayerYaw, lastPlayerPitch;
     private boolean cullBefore;
     private Perspective viewBefore;
     private boolean viewPushed;
@@ -57,12 +59,23 @@ public final class FreecamModule extends Module implements HudOverlay {
         MinecraftClient mc = MinecraftClient.getInstance();
         if (mc.player == null || mc.world == null) return;
 
-        cam = new OtherClientPlayerEntity(mc.world, mc.player.getGameProfile());
-        cam.copyPositionAndRotation(mc.player);
-        cam.noClip = true;
-
         savedYaw = mc.player.getYaw();
         savedPitch = mc.player.getPitch();
+        camYaw = savedYaw;
+        camPitch = savedPitch;
+        lastPlayerYaw = savedYaw;
+        lastPlayerPitch = savedPitch;
+
+        cam = new OtherClientPlayerEntity(mc.world, mc.player.getGameProfile());
+        cam.copyPositionAndRotation(mc.player);
+        cam.setYaw(camYaw);
+        cam.setPitch(camPitch);
+        cam.setHeadYaw(camYaw);
+        cam.lastYaw = camYaw;
+        cam.lastPitch = camPitch;
+        cam.lastHeadYaw = camYaw;
+        cam.noClip = true;
+
         velX = velY = velZ = 0;
         scrolled = 1.0f;
 
@@ -101,6 +114,7 @@ public final class FreecamModule extends Module implements HudOverlay {
             mc.setCameraEntity(mc.player);
             mc.player.setYaw(savedYaw);
             mc.player.setPitch(savedPitch);
+            mc.player.setHeadYaw(savedYaw);
         }
 
         cam = null;
@@ -123,7 +137,7 @@ public final class FreecamModule extends Module implements HudOverlay {
         if ((walk & (WALK_FWD | WALK_BACK | WALK_LEFT | WALK_RIGHT)) == 0) {
             Vec3d motion = mc.player.getVelocity();
             if (motion.x * motion.x + motion.z * motion.z >= 1e-8) {
-                double yaw = Math.toRadians(mc.player.getYaw());
+                double yaw = Math.toRadians(savedYaw);
                 double lx = -Math.sin(yaw);
                 double lz = Math.cos(yaw);
                 double along = motion.x * lx + motion.z * lz;
@@ -165,6 +179,24 @@ public final class FreecamModule extends Module implements HudOverlay {
             return;
         }
 
+        // Apply wrapped mouse-look delta to the freecam entity without spinning
+        float curYaw = mc.player.getYaw();
+        float curPitch = mc.player.getPitch();
+        float dYaw = MathHelper.wrapDegrees(curYaw - lastPlayerYaw);
+        float dPitch = curPitch - lastPlayerPitch;
+        lastPlayerYaw = curYaw;
+        lastPlayerPitch = curPitch;
+
+        camYaw += dYaw;
+        camPitch = MathHelper.clamp(camPitch + dPitch, -90.0f, 90.0f);
+
+        cam.lastYaw = cam.getYaw();
+        cam.lastPitch = cam.getPitch();
+        cam.lastHeadYaw = cam.getHeadYaw();
+        cam.setYaw(camYaw);
+        cam.setPitch(camPitch);
+        cam.setHeadYaw(camYaw);
+
         var o = mc.options;
         boolean fwd = o.forwardKey.isPressed();
         boolean back = o.backKey.isPressed();
@@ -197,7 +229,7 @@ public final class FreecamModule extends Module implements HudOverlay {
             double side = (left ? 1 : 0) - (right ? 1 : 0);
             double rise = (up ? 1 : 0) - (down ? 1 : 0);
 
-            double yaw = Math.toRadians(cam.getYaw());
+            double yaw = Math.toRadians(camYaw);
             double lx = -Math.sin(yaw);
             double lz = Math.cos(yaw);
             double leftX = lz;
@@ -229,16 +261,8 @@ public final class FreecamModule extends Module implements HudOverlay {
         if (mc.getCameraEntity() != cam) mc.setCameraEntity(cam);
     }
 
-    /** Runs every frame so the camera turns smoothly with the mouse. */
     @Override
     public void renderOverlay(DrawContext ctx, MinecraftClient mc, float tickDelta) {
-        if (cam == null || mc.player == null) return;
-        float yaw = mc.player.getYaw();
-        float pitch = mc.player.getPitch();
-        cam.setYaw(yaw);
-        cam.setPitch(pitch);
-        cam.setHeadYaw(yaw);
-        cam.lastYaw = yaw;
-        cam.lastPitch = pitch;
+        // Rotation is now updated cleanly via wrapped deltas in preTick()
     }
 }
