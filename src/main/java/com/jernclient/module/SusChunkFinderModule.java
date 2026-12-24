@@ -2,6 +2,7 @@ package com.jernclient.module;
 
 import com.jernclient.core.Category;
 import com.jernclient.core.Module;
+import com.jernclient.gui.Gfx;
 import com.jernclient.gui.Theme;
 import com.jernclient.render.Gate;
 import com.jernclient.render.HudOverlay;
@@ -24,6 +25,8 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
     public final NumberSetting minScore = add(new NumberSetting("Min Score", 15, 5, 100, 1));
     public final NumberSetting maxRange = add(new NumberSetting("Range (chunks)", 8, 2, 16, 1));
     private final ColorSetting color = add(new ColorSetting("Color", 0xFFFF3333));
+    private final NumberSetting fillOpacity = add(new NumberSetting("Fill Opacity", 25, 0, 80, 5));
+    private final NumberSetting cornerRadius = add(new NumberSetting("Corner Radius", 2.0, 0.0, 4.0, 0.5));
     private final BoolSetting showLabels = add(new BoolSetting("Labels", true));
     private final BoolSetting showTracers = add(new BoolSetting("Tracers", false));
 
@@ -106,6 +109,68 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         return score;
     }
 
+    /** Draws a smooth rounded-corner chunk border and soft translucent floor fill. */
+    private void drawRoundedChunk(Overlay3D o, DrawContext ctx, double x0, double z0, double x1, double z1,
+                                  double y, double r, int lineCol, int glowCol, int fillCol) {
+        int segs = 8; // segments per rounded corner for smooth curves
+
+        // Soft translucent fill using screen-space bounding box of the chunk footprint
+        if ((fillCol >>> 24) > 0) {
+            double[] p0 = o.project(x0, y, z0);
+            double[] p1 = o.project(x1, y, z0);
+            double[] p2 = o.project(x1, y, z1);
+            double[] p3 = o.project(x0, y, z1);
+            if (p0[2] > 0.08 && p1[2] > 0.08 && p2[2] > 0.08 && p3[2] > 0.08) {
+                double minX = Math.min(Math.min(p0[0], p1[0]), Math.min(p2[0], p3[0]));
+                double maxX = Math.max(Math.max(p0[0], p1[0]), Math.max(p2[0], p3[0]));
+                double minY = Math.min(Math.min(p0[1], p1[1]), Math.min(p2[1], p3[1]));
+                double maxY = Math.max(Math.max(p0[1], p1[1]), Math.max(p2[1], p3[1]));
+                int fx = Math.max(0, (int) Math.floor(minX));
+                int fy = Math.max(0, (int) Math.floor(minY));
+                int fw = Math.min(o.w, (int) Math.ceil(maxX)) - fx;
+                int fh = Math.min(o.h, (int) Math.ceil(maxY)) - fy;
+                if (fw > 2 && fh > 2 && fw < o.w && fh < o.h) {
+                    int pxRad = Math.max(2, Math.min(10, Math.min(fw, fh) / 6));
+                    Gfx.roundRect(ctx, fx, fy, fw, fh, pxRad, fillCol);
+                }
+            }
+        }
+
+        // Straight edges between the rounded corners
+        // Outer glow pass + crisp inner line pass
+        drawEdgePair(o, x0 + r, y, z0, x1 - r, y, z0, glowCol, lineCol);
+        drawEdgePair(o, x1, y, z0 + r, x1, y, z1 - r, glowCol, lineCol);
+        drawEdgePair(o, x1 - r, y, z1, x0 + r, y, z1, glowCol, lineCol);
+        drawEdgePair(o, x0, y, z1 - r, x0, y, z0 + r, glowCol, lineCol);
+
+        // 4 smooth quarter-circle corners
+        drawArc(o, x0 + r, z0 + r, y, r, Math.PI, Math.PI * 1.5, segs, glowCol, lineCol);       // NW
+        drawArc(o, x1 - r, z0 + r, y, r, Math.PI * 1.5, Math.PI * 2.0, segs, glowCol, lineCol); // NE
+        drawArc(o, x1 - r, z1 - r, y, r, 0.0, Math.PI * 0.5, segs, glowCol, lineCol);           // SE
+        drawArc(o, x0 + r, z1 - r, y, r, Math.PI * 0.5, Math.PI, segs, glowCol, lineCol);       // SW
+    }
+
+    private void drawEdgePair(Overlay3D o, double x0, double y0, double z0, double x1, double y1, double z1,
+                              int glowCol, int lineCol) {
+        o.line3(x0, y0, z0, x1, y1, z1, glowCol, 4);
+        o.line3(x0, y0, z0, x1, y1, z1, lineCol, 2);
+    }
+
+    private void drawArc(Overlay3D o, double cx, double cz, double y, double r,
+                         double startAng, double endAng, int segs, int glowCol, int lineCol) {
+        if (r <= 0.01) return;
+        double prevX = cx + Math.cos(startAng) * r;
+        double prevZ = cz + Math.sin(startAng) * r;
+        for (int i = 1; i <= segs; i++) {
+            double ang = startAng + (endAng - startAng) * (i / (double) segs);
+            double nx = cx + Math.cos(ang) * r;
+            double nz = cz + Math.sin(ang) * r;
+            drawEdgePair(o, prevX, y, prevZ, nx, y, nz, glowCol, lineCol);
+            prevX = nx;
+            prevZ = nz;
+        }
+    }
+
     @Override
     public void renderOverlay(DrawContext ctx, MinecraftClient mc, float tickDelta) {
         if (!Gate.ok(mc) || mc.player == null || susChunks.isEmpty()) return;
@@ -113,30 +178,31 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         Overlay3D o = Overlay3D.begin(ctx, mc, tickDelta);
         if (o == null) return;
 
-        int argb = 0xFF000000 | (color.rgb() & 0xFFFFFF);
+        int rgb = color.rgb() & 0xFFFFFF;
+        int lineCol = 0xFF000000 | rgb;
+        int glowCol = Theme.alpha(lineCol, 0.22f);
+        float fillAlpha = fillOpacity.get().floatValue() / 100.0f;
+        int fillCol = Theme.alpha(lineCol, fillAlpha);
+        double r = Math.min(cornerRadius.get(), 4.0);
         double y = Math.floor(mc.player.getY());
 
         for (Map.Entry<ChunkPos, Integer> entry : susChunks.entrySet()) {
             ChunkPos cp = entry.getKey();
             int score = entry.getValue();
-            double x0 = cp.getStartX();
-            double z0 = cp.getStartZ();
-            double x1 = x0 + 16.0;
-            double z1 = z0 + 16.0;
-            double cx = x0 + 8.0;
-            double cz = z0 + 8.0;
+            double x0 = cp.getStartX() + 0.1;
+            double z0 = cp.getStartZ() + 0.1;
+            double x1 = cp.getStartX() + 15.9;
+            double z1 = cp.getStartZ() + 15.9;
+            double cx = cp.getStartX() + 8.0;
+            double cz = cp.getStartZ() + 8.0;
 
-            // Smooth chunk border square at player height
-            o.line3(x0, y, z0, x1, y, z0, argb, 2);
-            o.line3(x1, y, z0, x1, y, z1, argb, 2);
-            o.line3(x1, y, z1, x0, y, z1, argb, 2);
-            o.line3(x0, y, z1, x0, y, z0, argb, 2);
+            drawRoundedChunk(o, ctx, x0, z0, x1, z1, y, r, lineCol, glowCol, fillCol);
 
             if (showTracers.get()) {
-                o.tracer("Center", cx, y, cz, Theme.alpha(argb, 0.55f), 1);
+                o.tracer("Center", cx, y, cz, Theme.alpha(lineCol, 0.55f), 1);
             }
             if (showLabels.get()) {
-                o.label("SUS " + score, cx, y + 1.5, cz, argb, 1.0f);
+                o.label("SUS " + score, cx, y + 1.5, cz, lineCol, 1.0f);
             }
         }
     }
