@@ -155,11 +155,14 @@ public final class CharacterModule extends Module {
       for (int y = 0; y < h; y++) {
          int row = y * w;
          for (int x = 0; x < w; x++) {
-            image.setColorArgb(x, y, px[row + x]);
+            int c = px[row + x];
+            int argb = (c & 0xFF00FF00) | ((c & 0x00FF0000) >> 16) | ((c & 0x000000FF) << 16);
+            image.setColorArgb(x, y, argb);
          }
       }
 
       NativeImageBackedTexture tex = new NativeImageBackedTexture(() -> id.toString(), image);
       MinecraftClient.getInstance().getTextureManager().registerTexture(id, tex);
+      tex.upload();
    }
 }
