@@ -184,6 +184,22 @@ public final class Gfx {
         }
     }
 
+    /** Draws a smooth, rotated hardware-accelerated line (no pixel-art staircasing). */
+    public static void smoothLine(DrawContext ctx, double x0, double y0, double x1, double y1, int color, float thickness) {
+        float dx = (float) (x1 - x0);
+        float dy = (float) (y1 - y0);
+        float len = (float) Math.hypot(dx, dy);
+        if (len < 0.5f) return;
+
+        var matrices = ctx.getMatrices();
+        matrices.pushMatrix();
+        matrices.translate((float) x0, (float) y0);
+        matrices.rotate((float) Math.atan2(dy, dx));
+        int half = Math.max(0, (int) (thickness * 0.5f));
+        ctx.fill(0, -half, (int) Math.min(len, 4000f), Math.max(1, (int) thickness) - half, color);
+        matrices.popMatrix();
+    }
+
     /** Small solid triangle used for collapse arrows. */
     public static void triangle(DrawContext c, int cx, int cy, boolean down, int color) {
         for (int i = 0; i < 4; i++) {
