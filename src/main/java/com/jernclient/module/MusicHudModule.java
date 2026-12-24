@@ -316,32 +316,57 @@ public final class MusicHudModule extends Module implements HudOverlay {
         return sb + dots;
     }
 
-    /** Renders thicker/bolder text using a subtle horizontal double-pass. */
+    /** Renders thick, puffy bubble-like text using a soft 4-direction micro-offset. */
     private static void boldText(DrawContext ctx, String text, int x, int y, int color) {
-        Gfx.text(ctx, text, x, y, color);
+        var matrices = ctx.getMatrices();
+        float[] ox = {0.0f, 0.7f, 0.0f, 0.7f};
+        float[] oy = {0.0f, 0.0f, 0.5f, 0.5f};
+        for (int i = 0; i < ox.length; i++) {
+            matrices.pushMatrix();
+            matrices.translate(ox[i], oy[i]);
+            Gfx.text(ctx, text, x, y, color);
+            matrices.popMatrix();
+        }
+    }
+
+    /** Renders scaled-up bubbly text with a soft outer halo for the active lyric. */
+    private static void bubbleText(DrawContext ctx, String text, int x, int y, float scale, int color, float alpha) {
         var matrices = ctx.getMatrices();
         matrices.pushMatrix();
-        matrices.translate(0.6f, 0.0f);
-        Gfx.text(ctx, text, x, y, color);
+        matrices.translate((float) x, (float) y);
+        matrices.scale(scale, scale);
+        // Soft rounded outer glow/outline to give it a puffy bubble feel
+        int halo = Theme.alpha(color, 0.28f * alpha);
+        boldText(ctx, text, -1, 0, halo);
+        boldText(ctx, text, 1, 0, halo);
+        boldText(ctx, text, 0, -1, halo);
+        boldText(ctx, text, 0, 1, halo);
+        // Crisp thick main fill
+        boldText(ctx, text, 0, 0, Theme.alpha(color, alpha));
         matrices.popMatrix();
     }
 
-    /** Renders the floating karaoke-style line with a glowing cyan left-to-right sweep. */
+    /** Renders the floating karaoke-style line with a thick, bubbly cyan left-to-right sweep. */
     private static void drawKaraokeLine(DrawContext ctx, String text, int x, int y, float progress, float alpha) {
-        int totalW = Gfx.width(text);
+        float scale = 1.25f;
+        int totalW = Math.round(Gfx.width(text) * scale);
         int fillW = Math.round(totalW * Math.max(0f, Math.min(1f, progress)));
 
-        // Subtle dark drop shadow for readability directly over gameplay
-        boldText(ctx, text, x + 1, y + 1, Theme.alpha(0xFF000000, 0.65f * alpha));
+        // Soft dark drop shadow for readability directly over gameplay
+        var matrices = ctx.getMatrices();
+        matrices.pushMatrix();
+        matrices.translate((float) (x + 1), (float) (y + 2));
+        matrices.scale(scale, scale);
+        boldText(ctx, text, 0, 0, Theme.alpha(0xFF000000, 0.65f * alpha));
+        matrices.popMatrix();
 
-        // Base un-sung white text
-        boldText(ctx, text, x, y, Theme.alpha(Theme.WHITE, alpha));
+        // Base un-sung white bubbly text
+        bubbleText(ctx, text, x, y, scale, Theme.WHITE, alpha * 0.92f);
 
-        // Sweeping glowing cyan highlight clipped to progress width
+        // Sweeping glowing cyan bubble highlight clipped to progress width
         if (fillW > 0) {
-            ctx.enableScissor(x - 1, y - 2, x + fillW, y + 12);
-            boldText(ctx, text, x, y, Theme.alpha(Theme.ELECTRIC, 0.30f * alpha));
-            boldText(ctx, text, x, y, Theme.alpha(Theme.ELECTRIC, alpha));
+            ctx.enableScissor(x - 3, y - 3, x + fillW + 2, y + Math.round(14 * scale));
+            bubbleText(ctx, text, x, y, scale, Theme.ELECTRIC, alpha);
             ctx.disableScissor();
         }
     }
@@ -461,17 +486,17 @@ public final class MusicHudModule extends Module implements HudOverlay {
         int slideOffset = Math.round((1.0f - ease) * (floating ? 10.0f : 8.0f));
 
         if (floating) {
-            // 3A. Floating lyrics stack directly on screen with karaoke cyan sweep
+            // 3A. Floating thick bubbly lyrics stack directly on screen with karaoke cyan sweep
             double lineStart = list.get(idx).timeSec;
             double lineEnd = (idx + 1 < list.size()) ? list.get(idx + 1).timeSec : Math.max(lineStart + 3.0, durationSec);
             double lineDur = Math.max(0.5, lineEnd - lineStart);
             float karaokeProg = (float) ((smoothPosSec - lineStart) / lineDur);
 
-            int ly = y + cardH + 14;
-            int lineSpacing = 14;
+            int ly = y + cardH + 16;
+            int lineSpacing = 17;
             int maxLyricW = Math.max(w + 60, 260);
             int[] offsets = {-1, 0, 1, 2, 3, 4, 5};
-            float[] alphas = {0.42f, 1.0f, 0.78f, 0.62f, 0.46f, 0.30f, 0.16f};
+            float[] alphas = {0.42f, 1.0f, 0.78f, 0.60f, 0.44f, 0.28f, 0.14f};
 
             for (int k = 0; k < offsets.length; k++) {
                 int lineIdx = idx + offsets[k];
@@ -481,10 +506,10 @@ public final class MusicHudModule extends Module implements HudOverlay {
                 float a = alphas[k];
 
                 if (offsets[k] == 0) {
-                    drawKaraokeLine(ctx, text, x + 2, rowY, karaokeProg, a);
+                    drawKaraokeLine(ctx, text, x + 2, rowY - 1, karaokeProg, a);
                 } else {
-                    Gfx.text(ctx, text, x + 3, rowY + 1, Theme.alpha(0xFF000000, 0.50f * a));
-                    Gfx.text(ctx, text, x + 2, rowY, Theme.alpha(Theme.SILVER, a));
+                    boldText(ctx, text, x + 3, rowY + 1, Theme.alpha(0xFF000000, 0.50f * a));
+                    boldText(ctx, text, x + 2, rowY, Theme.alpha(Theme.SILVER, a));
                 }
             }
         } else {
