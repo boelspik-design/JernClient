@@ -1,4 +1,3 @@
-// Drop into a new EntityEspModule.java or your existing entity renderer
 package com.jernclient.module;
 
 import com.jernclient.core.Category;
@@ -18,7 +17,7 @@ import net.minecraft.entity.mob.MobEntity;
 import net.minecraft.entity.player.PlayerEntity;
 
 /** Port of Crimson's PlayerESP, EntityESP, and ItemESP using jernclient's Overlay3D. */
-public final class CrimsonEntityEspModule extends Module implements HudOverlay {
+public final class EspModule extends Module implements HudOverlay {
     private final BoolSetting players = add(new BoolSetting("PlayerESP", true));
     private final ColorSetting playerColor = add(new ColorSetting("Player Color", 0xFFDC1E2D)); // 220, 30, 45
     private final NumberSetting playerRange = add(new NumberSetting("Player Range", 64, 8, 256, 8));
@@ -34,7 +33,7 @@ public final class CrimsonEntityEspModule extends Module implements HudOverlay {
     private final BoolSetting showLabels = add(new BoolSetting("Labels", true));
     private final BoolSetting showTracers = add(new BoolSetting("Tracers", false));
 
-    public CrimsonEntityEspModule() {
+    public EspModule() {
         super("Entity ESP", "Highlights players, mobs, and items (ported from Crimson).", Category.RENDER, false);
     }
 
