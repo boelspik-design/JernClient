@@ -6,7 +6,8 @@ import net.minecraft.client.gui.DrawContext;
 import net.minecraft.util.Identifier;
 
 /**
- * Thin drawing layer with fast anti-aliased lines and rounded rectangles.
+ * Thin drawing layer with fast anti-aliased lines, rounded rectangles,
+ * and bubbly glossy card/pill helpers.
  */
 public final class Gfx {
     private static final Identifier LOGO_256 = Identifier.of("jernclient", "textures/gui/logo_256.png");
@@ -39,6 +40,12 @@ public final class Gfx {
     public static void glow(DrawContext c, int x, int y, int w, int h, int color) {
         border(c, x - 2, y - 2, w + 4, h + 4, Theme.alpha(color, 0.07f));
         border(c, x - 1, y - 1, w + 2, h + 2, Theme.alpha(color, 0.16f));
+    }
+
+    /** Soft two-step rounded outer glow for bubbly cards and pills. */
+    public static void roundGlow(DrawContext c, int x, int y, int w, int h, int r, int color) {
+        roundRect(c, x - 2, y - 2, w + 4, h + 4, r + 2, Theme.alpha(color, 0.09f));
+        roundRect(c, x - 1, y - 1, w + 2, h + 2, r + 1, Theme.alpha(color, 0.18f));
     }
 
     public static int width(String s) {
@@ -93,6 +100,26 @@ public final class Gfx {
                 c.fill(right, y + h - 1 - i, right + 1, y + h - i, ec);
             }
         }
+    }
+
+    /** Glossy capsule pill with soft outer glow and top sheen. */
+    public static void bubblePill(DrawContext c, int x, int y, int w, int h, int color, float glowAlpha) {
+        int r = h / 2;
+        if (glowAlpha > 0.01f) {
+            roundRect(c, x - 2, y - 1, w + 4, h + 3, r + 2, Theme.alpha(color, glowAlpha));
+        }
+        roundRect(c, x, y, w, h, r, color);
+        int glossH = Math.max(2, h / 3);
+        roundRect(c, x + 4, y + 1, Math.max(0, w - 8), glossH, r, Theme.alpha(0xFFFFFFFF, 0.16f));
+    }
+
+    /** Cushioned bubbly card with drop shadow, subtle halo, and top gloss. */
+    public static void bubbleCard(DrawContext c, int x, int y, int w, int h, int r, int bgColor, int accentColor) {
+        roundRect(c, x + 1, y + 4, w, h, r, 0x4D000000);
+        roundRect(c, x - 1, y - 1, w + 2, h + 2, r + 1, Theme.alpha(accentColor, 0.22f));
+        roundRect(c, x, y, w, h, r, bgColor);
+        int sheenH = Math.max(3, Math.min(7, h / 5));
+        roundRect(c, x + Math.max(6, r / 2), y + 2, Math.max(0, w - Math.max(12, r)), sheenH, sheenH / 2, Theme.alpha(0xFFFFFFFF, 0.08f));
     }
 
     /** Thin V-shaped chevron used for collapse arrows. */
@@ -219,10 +246,8 @@ public final class Gfx {
         c.drawTexture(RenderPipelines.GUI_TEXTURED, tex, x, y, 0f, 0f, size, size, texSize, texSize, texSize, texSize);
     }
 
-    /** Standard translucent HUD box. */
+    /** Standard bubbly translucent HUD box. */
     public static void hudBox(DrawContext c, int x, int y, int w, int h) {
-        roundRect(c, x, y, w, h, 3, Theme.alpha(Theme.BG_SECOND, 0.78f));
-        border(c, x, y, w, h, Theme.alpha(Theme.BORDER, 0.9f));
-        rect(c, x + 1, y, w - 2, 1, Theme.alpha(Theme.ELECTRIC, 0.7f));
+        bubbleCard(c, x, y, w, h, 10, Theme.alpha(Theme.BG_SECOND, 0.84f), Theme.ELECTRIC);
     }
 }
