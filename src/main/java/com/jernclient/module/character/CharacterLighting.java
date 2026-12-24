@@ -6,6 +6,7 @@ import net.fabricmc.api.Environment;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.DiffuseLighting;
 import net.minecraft.client.world.ClientWorld;
+import net.minecraft.world.World;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
@@ -19,7 +20,7 @@ public final class CharacterLighting {
    private static final Lights ITEMS_3D = transformed(
       new Matrix4f().scaling(1.0F, -1.0F, 1.0F).rotateYXZ(1.0821041F, 3.2375858F, 0.0F).rotateYXZ((float) (-Math.PI / 8), (float) (Math.PI * 3.0 / 4.0), 0.0F)
    );
-   private static DiffuseLighting.Type entry = DiffuseLighting.Type.WORLD;
+   private static DiffuseLighting.Type entry;
 
    private CharacterLighting() {
    }
@@ -29,18 +30,12 @@ public final class CharacterLighting {
    }
 
    static Lights current() {
-      return switch (entry) {
-         case WORLD -> nether() ? NETHER : Lights.WORLD;
-         case ITEMS_FLAT -> ITEMS_FLAT;
-         case ITEMS_3D -> ITEMS_3D;
-         case INVENTORY, ENTITY_IN_INVENTORY -> INVENTORY;
-         default -> throw new MatchException(null, null);
-      };
+      return nether() ? NETHER : Lights.WORLD;
    }
 
    private static boolean nether() {
       ClientWorld world = MinecraftClient.getInstance().world;
-      return world != null && world.getDimension().ultrawarm();
+      return world != null && world.getRegistryKey() == World.NETHER;
    }
 
    private static Lights transformed(Matrix4f matrix) {
