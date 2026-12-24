@@ -37,6 +37,7 @@ public final class ModuleManager {
         register(new FullbrightModule());
         // Visuals
         register(new CrosshairModule());
+        register(new CsKnifeModule());
         register(new CustomFovModule());
         register(new BlockOverlayModule());
         register(new TargetEspModule());
