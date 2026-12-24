@@ -1,6 +1,7 @@
 package com.jernclient.core;
 
 import com.jernclient.module.*;
+import com.jernclient.module.character.CharacterModule;
 
 import java.util.*;
 
@@ -38,6 +39,7 @@ public final class ModuleManager {
         // Visuals
         register(new CrosshairModule());
         register(new CsKnifeModule());
+        register(new CharacterModule());
         register(new CustomFovModule());
         register(new BlockOverlayModule());
         register(new TargetEspModule());
