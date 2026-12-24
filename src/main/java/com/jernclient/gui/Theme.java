@@ -1,18 +1,27 @@
 package com.jernclient.gui;
 
-/** Official JernClient palette. */
+/** Official JernClient palette — Bubbly Edition. */
 public final class Theme {
-    public static final int BG_MAIN   = 0xFF070A10;
-    public static final int BG_SECOND = 0xFF0C1220;
-    public static final int PANEL     = 0xFF111C2E;
-    public static final int ELEVATED  = 0xFF172640;
-    public static final int PRIMARY   = 0xFF087FFF;
-    public static final int ELECTRIC  = 0xFF00BFFF;
-    public static final int BRIGHT    = 0xFF38A7FF;
-    public static final int WHITE     = 0xFFF5F8FF;
-    public static final int SILVER    = 0xFFBFC9D8;
-    public static final int MUTED     = 0xFF8998AD;
-    public static final int BORDER    = 0xFF263A55;
+    // Softer, lifted dark-blue bases for a cushioned glass-bubble look
+    public static final int BG_MAIN   = 0xFF0A101D;
+    public static final int BG_SECOND = 0xFF10192D;
+    public static final int PANEL     = 0xFF15233B;
+    public static final int ELEVATED  = 0xFF1E3254;
+
+    // Brighter, juicier accent blues
+    public static final int PRIMARY   = 0xFF1A8CFF;
+    public static final int ELECTRIC  = 0xFF2CD4FF;
+    public static final int BRIGHT    = 0xFF63BAFF;
+
+    // Crisp, friendly text & soft borders
+    public static final int WHITE     = 0xFFF7FAFF;
+    public static final int SILVER    = 0xFFC7D4E8;
+    public static final int MUTED     = 0xFF8EA1BD;
+    public static final int BORDER    = 0xFF2D466B;
+
+    // Extra helpers for glossy highlights and soft bubble shadows
+    public static final int SHEEN     = 0xFFFFFFFF;
+    public static final int SHADOW    = 0xFF02060D;
 
     private Theme() {}
 
@@ -22,6 +31,7 @@ public final class Theme {
         return (al << 24) | (c & 0xFFFFFF);
     }
 
+    /** Linearly interpolates between two ARGB colours. */
     public static int lerp(int a, int b, float t) {
         t = Math.max(0f, Math.min(1f, t));
         int out = 0;
@@ -31,5 +41,10 @@ public final class Theme {
             out |= (Math.round(ca + (cb - ca) * t) & 0xFF) << shift;
         }
         return out;
+    }
+
+    /** Lightens a colour toward white by the given amount (0..1). */
+    public static int brighten(int c, float amount) {
+        return lerp(c, 0xFFFFFFFF, amount);
     }
 }
