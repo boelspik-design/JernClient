@@ -8,7 +8,7 @@ import net.minecraft.entity.Entity;
 import net.minecraft.util.math.Vec3d;
 
 /**
- * Draws 3D boxes, translucent fills, glow halos, floating labels, and tracers as a 2D overlay
+ * Draws 3D boxes, translucent fills, glow halos, floating labels, and smooth tracers as a 2D overlay
  * using camera-space projection with proper near-plane clipping and zero per-box allocations.
  */
 public final class Overlay3D {
@@ -112,7 +112,7 @@ public final class Overlay3D {
                 || (sy0 < -2 && sy1 < -2) || (sy0 > h + 2 && sy1 > h + 2)) {
             return;
         }
-        Gfx.line(ctx, sx0, sy0, sx1, sy1, color, thick, w, h);
+        Gfx.smoothLine(ctx, sx0, sy0, sx1, sy1, color, thick);
     }
 
     public void line3(double x0, double y0, double z0, double x1, double y1, double z1, int color, int thick) {
@@ -198,8 +198,8 @@ public final class Overlay3D {
                             || (sy0 < -2 && sy1 < -2) || (sy0 > h + 2 && sy1 > h + 2)) {
                         continue;
                     }
-                    if (glow) Gfx.line(ctx, sx0, sy0, sx1, sy1, haloColor, glowThick, w, h);
-                    Gfx.line(ctx, sx0, sy0, sx1, sy1, outlineColor, thick, w, h);
+                    if (glow) Gfx.smoothLine(ctx, sx0, sy0, sx1, sy1, haloColor, glowThick);
+                    Gfx.smoothLine(ctx, sx0, sy0, sx1, sy1, outlineColor, thick);
                 } else {
                     if (glow) drawClippedEdge(px8[a], py8[a], pz8[a], px8[b], py8[b], pz8[b], haloColor, glowThick);
                     drawClippedEdge(px8[a], py8[a], pz8[a], px8[b], py8[b], pz8[b], outlineColor, thick);
@@ -230,6 +230,6 @@ public final class Overlay3D {
         double[] p = project(x, y, z);
         double ox = halfW;
         double oy = "Bottom".equals(origin) ? h : ("Top".equals(origin) ? 0 : halfH);
-        Gfx.line(ctx, ox, oy, p[0], p[1], color, thick, w, h);
+        Gfx.smoothLine(ctx, ox, oy, p[0], p[1], color, thick);
     }
 }
