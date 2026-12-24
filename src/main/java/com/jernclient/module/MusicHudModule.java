@@ -15,6 +15,8 @@ import net.minecraft.client.gl.RenderPipelines;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.texture.NativeImage;
 import net.minecraft.client.texture.NativeImageBackedTexture;
+import net.minecraft.text.Style;
+import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
 
 import javax.imageio.ImageIO;
@@ -41,6 +43,9 @@ import java.util.regex.Pattern;
 
 /** Shows the currently playing song, album art, progress, and synced lyrics (Classic or Floating style). */
 public final class MusicHudModule extends Module implements HudOverlay {
+    private static final Style LYRICS_STYLE =
+            Style.EMPTY.withFont(Identifier.of("jernclient", "lyrics_bold"));
+
     private final ModeSetting style = add(new ModeSetting("Style", "Floating", "Classic", "Floating"));
     private final NumberSetting posX = add(new NumberSetting("X", 14, 0, 1000, 2));
     private final NumberSetting posY = add(new NumberSetting("Y", 14, 0, 600, 2));
@@ -316,7 +321,28 @@ public final class MusicHudModule extends Module implements HudOverlay {
         return sb + dots;
     }
 
-    /** Renders slightly thicker text using a single subtle horizontal pass. */
+    private static Text styled(String s) {
+        return Text.literal(s).setStyle(LYRICS_STYLE);
+    }
+
+    private static int lyricWidth(String s) {
+        return MinecraftClient.getInstance().textRenderer.getWidth(styled(s));
+    }
+
+    private static String trimLyricToWidth(String text, int maxW) {
+        if (lyricWidth(text) <= maxW) return text;
+        String dots = "...";
+        int dotsW = lyricWidth(dots);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (lyricWidth(sb.toString() + ch) + dotsW > maxW) break;
+            sb.append(ch);
+        }
+        return sb + dots;
+    }
+
+    /** Renders slightly thicker text for the song title on the card. */
     private static void boldText(DrawContext ctx, String text, int x, int y, int color) {
         Gfx.text(ctx, text, x, y, color);
         var matrices = ctx.getMatrices();
@@ -326,37 +352,26 @@ public final class MusicHudModule extends Module implements HudOverlay {
         matrices.popMatrix();
     }
 
-    /** Renders clean, slightly scaled-up text. */
-    private static void bubbleText(DrawContext ctx, String text, int x, int y, float scale, int color, float alpha) {
-        var matrices = ctx.getMatrices();
-        matrices.pushMatrix();
-        matrices.translate((float) x, (float) y);
-        matrices.scale(scale, scale);
-        boldText(ctx, text, 0, 0, Theme.alpha(color, alpha));
-        matrices.popMatrix();
+    /** Draws smooth, crisp custom-font text with no double-pass bloat. */
+    private static void lyricText(DrawContext ctx, String text, int x, int y, int color) {
+        ctx.drawText(MinecraftClient.getInstance().textRenderer, styled(text), x, y, color, false);
     }
 
-    /** Renders the floating karaoke-style line with a crisp cyan left-to-right sweep. */
+    /** Renders the floating karaoke-style line with a clean cyan left-to-right sweep. */
     private static void drawKaraokeLine(DrawContext ctx, String text, int x, int y, float progress, float alpha) {
-        float scale = 1.1f;
-        int totalW = Math.round(Gfx.width(text) * scale);
+        int totalW = lyricWidth(text);
         int fillW = Math.round(totalW * Math.max(0f, Math.min(1f, progress)));
 
-        // Light drop shadow for readability over gameplay
-        var matrices = ctx.getMatrices();
-        matrices.pushMatrix();
-        matrices.translate((float) (x + 1), (float) (y + 1));
-        matrices.scale(scale, scale);
-        Gfx.text(ctx, text, 0, 0, Theme.alpha(0xFF000000, 0.60f * alpha));
-        matrices.popMatrix();
+        // Subtle dark drop shadow
+        lyricText(ctx, text, x + 1, y + 1, Theme.alpha(0xFF000000, 0.55f * alpha));
 
         // Base un-sung white text
-        bubbleText(ctx, text, x, y, scale, Theme.WHITE, alpha * 0.92f);
+        lyricText(ctx, text, x, y, Theme.alpha(Theme.WHITE, alpha));
 
         // Sweeping cyan highlight clipped to progress width
         if (fillW > 0) {
-            ctx.enableScissor(x - 1, y - 2, x + fillW + 1, y + Math.round(13 * scale));
-            bubbleText(ctx, text, x, y, scale, Theme.ELECTRIC, alpha);
+            ctx.enableScissor(x, y - 2, x + fillW, y + 14);
+            lyricText(ctx, text, x, y, Theme.alpha(Theme.ELECTRIC, alpha));
             ctx.disableScissor();
         }
     }
@@ -455,7 +470,7 @@ public final class MusicHudModule extends Module implements HudOverlay {
         if (list.isEmpty()) {
             lastLyricIdx = -1;
             if (!floating) {
-                Gfx.text(ctx, trimToWidth(fetchingLyrics ? "Loading lyrics..." : "No synced lyrics", w - pad * 2),
+                lyricText(ctx, trimLyricToWidth(fetchingLyrics ? "Loading lyrics..." : "No synced lyrics", w - pad * 2),
                         x + pad, timeY + 32, Theme.alpha(0xFFB8C7D9, 0.50f));
             }
             return;
@@ -476,7 +491,7 @@ public final class MusicHudModule extends Module implements HudOverlay {
         int slideOffset = Math.round((1.0f - ease) * (floating ? 10.0f : 8.0f));
 
         if (floating) {
-            // 3A. Floating lyrics stack directly on screen with crisp karaoke cyan sweep
+            // 3A. Floating lyrics stack using the smooth custom font
             double lineStart = list.get(idx).timeSec;
             double lineEnd = (idx + 1 < list.size()) ? list.get(idx + 1).timeSec : Math.max(lineStart + 3.0, durationSec);
             double lineDur = Math.max(0.5, lineEnd - lineStart);
@@ -491,15 +506,15 @@ public final class MusicHudModule extends Module implements HudOverlay {
             for (int k = 0; k < offsets.length; k++) {
                 int lineIdx = idx + offsets[k];
                 if (lineIdx < 0 || lineIdx >= list.size()) continue;
-                String text = trimToWidth(list.get(lineIdx).text, maxLyricW);
+                String text = trimLyricToWidth(list.get(lineIdx).text, maxLyricW);
                 int rowY = ly + k * lineSpacing + slideOffset;
                 float a = alphas[k];
 
                 if (offsets[k] == 0) {
                     drawKaraokeLine(ctx, text, x + 2, rowY - 1, karaokeProg, a);
                 } else {
-                    Gfx.text(ctx, text, x + 3, rowY + 1, Theme.alpha(0xFF000000, 0.50f * a));
-                    Gfx.text(ctx, text, x + 2, rowY, Theme.alpha(Theme.SILVER, a));
+                    lyricText(ctx, text, x + 3, rowY + 1, Theme.alpha(0xFF000000, 0.45f * a));
+                    lyricText(ctx, text, x + 2, rowY, Theme.alpha(Theme.SILVER, a));
                 }
             }
         } else {
@@ -514,9 +529,9 @@ public final class MusicHudModule extends Module implements HudOverlay {
             int mainAlpha = Math.max(30, Math.round(255 * ease));
             int nextAlpha = Math.max(20, Math.round(105 * (0.4f + 0.6f * ease)));
 
-            Gfx.text(ctx, trimToWidth(prev, maxLyricW), x + pad, ly + slideOffset, (prevAlpha << 24) | 0xB8C7D9);
-            boldText(ctx, trimToWidth(curr, maxLyricW), x + pad, ly + 13 + slideOffset, (mainAlpha << 24) | 0xFFFFFF);
-            Gfx.text(ctx, trimToWidth(next, maxLyricW), x + pad, ly + 26 + slideOffset, (nextAlpha << 24) | 0xB8C7D9);
+            lyricText(ctx, trimLyricToWidth(prev, maxLyricW), x + pad, ly + slideOffset, (prevAlpha << 24) | 0xB8C7D9);
+            lyricText(ctx, trimLyricToWidth(curr, maxLyricW), x + pad, ly + 13 + slideOffset, (mainAlpha << 24) | 0xFFFFFF);
+            lyricText(ctx, trimLyricToWidth(next, maxLyricW), x + pad, ly + 26 + slideOffset, (nextAlpha << 24) | 0xB8C7D9);
         }
     }
 }
