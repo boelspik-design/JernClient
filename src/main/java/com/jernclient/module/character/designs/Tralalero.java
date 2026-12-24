@@ -336,4 +336,216 @@ public final class Tralalero extends CharacterDesign {
          }
       );
       Shape fin = orient(blade(profile, 0.0F, 0.0F, 0.62F, 0.05F), -4.3F, 15.4F, 3.2F, new Vec3(-0.8F, -0.5F, -0.33F), new Vec3(0.25F, 0.05F, 1.0F));
-      return fin.
+      return fin.paint(Paint.radial(-10515274, -4.3F, 15.4F, 3.2F, 6.0F, -13346176)).move(0.0F, 0.0F, 0.8F);
+   }
+
+   private static Paint legPaint(float z0) {
+      return Paint.field((x, y, z) -> {
+         float front = smooth(z0 + 0.3F, z0 + 1.2F, z);
+         float pit = smooth(1.3F, 0.3F, Math.abs(y - 6.4F)) * smooth(z0 - 0.2F, z0 - 0.8F, z);
+         return Colors.mix(Colors.mix(-10055494, -8674358, front), -11634525, pit);
+      });
+   }
+
+   private static Shape leg(float x, float hy, float z, float lat) {
+      float k = 6.4F;
+      float t = hy - 6.4F;
+      Shape root = Shapes.capsule(x, hy, z, x, hy + 2.8F, z, 1.85F);
+      Shape thigh = Shapes.cone(x, hy + 0.3F, z, 2.0F, x - lat * 0.15F, k + 0.9F, z + 0.15F, 1.12F);
+      Shape quad = Shapes.ellipsoid(x + lat * 0.05F, k + 0.56F * t, z + 0.85F, 1.18F, 0.42F * t, 1.08F);
+      Shape outer = Shapes.ellipsoid(x + lat * 0.7F, k + 0.55F * t, z, 0.85F, 0.45F * t, 1.05F);
+      Shape inner = Shapes.ellipsoid(x - lat * 0.6F, k + 1.35F, z + 0.55F, 0.8F, 1.0F, 0.78F);
+      Shape hams = Shapes.ellipsoid(x, k + 0.55F * t, z - 0.7F, 1.2F, 0.45F * t, 0.95F);
+      Shape knee = Shapes.sphere(x - lat * 0.1F, k + 0.1F, z + 0.15F, 0.9F);
+      Shape cap = Shapes.ellipsoid(x - lat * 0.05F, k + 0.25F, z + 0.95F, 0.55F, 0.62F, 0.4F);
+      Shape shin = Shapes.cone(x - lat * 0.1F, k - 0.3F, z + 0.25F, 0.86F, x, 2.4F, z + 0.05F, 0.56F);
+      Shape calfIn = Shapes.ellipsoid(x - lat * 0.36F, k - 1.55F, z - 0.62F, 0.84F, 1.55F, 0.98F);
+      Shape calfOut = Shapes.ellipsoid(x + lat * 0.36F, k - 1.25F, z - 0.55F, 0.76F, 1.35F, 0.88F);
+      Shape heel = Shapes.cone(x, k - 2.7F, z - 0.55F, 0.5F, x, 2.2F, z - 0.5F, 0.42F);
+      Shape ankle = Shapes.sphere(x, 2.3F, z, 0.58F);
+      Shape limb = Shapes.union(
+            new Shape[]{root, Shapes.blend(0.3F, new Shape[]{thigh, quad, outer, inner, hams, knee, cap, shin, calfIn, calfOut, heel, ankle})}
+         )
+         .paint(legPaint(z));
+      Shape sole = flat(foot(0.0F), x, 0.6F, z, 0.6F, 0.52F).paint(Paint.vertical(-4604218, 0.2F, -657935, 0.3F));
+      return Shapes.union(new Shape[]{limb, sole.scale(1.15F, x, 0.0F, z)});
+   }
+
+   private static Shape orient(Shape s, float ox, float oy, float oz, Vec3 xAxis, Vec3 yHint) {
+      Vec3 x = xAxis.normalize();
+      Vec3 z = x.cross(yHint).normalize();
+      Vec3 y = z.cross(x);
+      float angle = (float)Math.acos(Math.max(-1.0F, Math.min(1.0F, (x.x() + y.y() + z.z() - 1.0F) * 0.5F)));
+      Shape r = angle < 1.0E-4F ? s : s.rotateAxis(y.z() - z.y(), z.x() - x.z(), x.y() - y.x(), (float)Math.toDegrees(angle), 0.0F, 0.0F, 0.0F);
+      return r.move(ox, oy, oz);
+   }
+
+   private static Shape flat(Shape2D profile, float x, float y, float z, float half, float round) {
+      return orient(Shapes.extrude(profile, half, round), x, y, z, Vec3.LEFT, Vec3.FORWARD);
+   }
+
+   private static Shape2D foot(float inset) {
+      Shape2D heel = Shape2D.circle(0.0F, -1.05F, 1.0F);
+      Shape2D ball = Shape2D.circle(0.0F, 1.4F, 1.22F);
+      Shape2D toe = Shape2D.circle(0.0F, 2.35F, 1.05F);
+      Shape2D outline = Shape2D.blend(2.2F, new Shape2D[]{heel, ball, toe});
+      return inset > 0.0F ? outline.inflate(-inset) : outline;
+   }
+
+   private static Shape shoe(float x, float z) {
+      Shape round = Shapes.blend(
+         0.8F, new Shape[]{Shapes.cone(x, 1.55F, z - 0.85F, 1.3F, x, 1.25F, z + 1.1F, 1.3F), Shapes.ellipsoid(x, 0.95F, z + 1.95F, 1.22F, 0.92F, 1.5F)}
+      );
+      Paint upperPaint = Paint.field((px, py, pz) -> Colors.mix(-13933608, -14989656, smooth(z - 0.6F, z - 1.3F, pz)));
+      Shape upper = Shapes.intersect(0.15F, round, flat(foot(0.1F), x, 2.0F, z, 1.3F, 0.25F)).paint(upperPaint);
+      Shape collar = Shapes.torus(x, 2.95F, z - 0.5F, 0.78F, 0.34F).rotate(-14.0F, 0.0F, 0.0F, x, 2.95F, z - 0.5F).color(-14989656);
+      Shape tongue = Shapes.ellipsoid(x, 2.9F, z + 0.35F, 0.52F, 0.4F, 0.7F).rotate(20.0F, 0.0F, 0.0F, x, 2.9F, z + 0.35F).color(-9593609);
+      Shape tab = Shapes.ellipsoid(x, 3.15F, z - 1.25F, 0.26F, 0.45F, 0.2F).color(-14989656);
+      return Shapes.blend(0.2F, new Shape[]{upper, collar, tongue, tab}).scale(1.15F, x, 0.0F, z);
+   }
+
+   private static Canvas laceCanvas() {
+      Canvas c = new Canvas(60, 76);
+
+      for (int i = 0; i < 4; i++) {
+         float y = 6.5F + i * 20.25F;
+         float w = 22.5F - i * 1.9F;
+         c.fill(Shape2D.box(30.0F, y, w, 4.1F, 4.1F), -1);
+         c.fill(Shape2D.circle(30.0F - w - 2.3F, y, 2.4F), -14274500);
+         c.fill(Shape2D.circle(30.0F + w + 2.3F, y, 2.4F), -14274500);
+      }
+
+      return c;
+   }
+
+   private static Canvas stripeCanvas() {
+      Canvas c = new Canvas(160, 30);
+      c.fill(Shape2D.line(20.0F, 9.0F, 140.0F, 21.0F, 13.0F), -1);
+      return c;
+   }
+
+   private static Decal stripe(Canvas c, float x, float z, float side) {
+      float s = 1.15F;
+      return Decal.project(c, x + side * 1.3F * s, 1.55F * s, z + 0.35F * s, side, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 3.6F * s, 0.68F * s)
+         .depth(0.9F, 0.9F)
+         .maxAngle(70.0F)
+         .flatLight(0.6F)
+         .occlusion(0.4F);
+   }
+
+   private static Decal laces(Canvas c, float x, float z) {
+      float s = 1.15F;
+      return Decal.project(c, x, 2.7F * s, z + 1.3F * s, 0.0F, 0.79F, 0.61F, 0.0F, 1.0F, 0.0F, 1.25F * s, 1.58F * s)
+         .depth(0.9F, 0.9F)
+         .flatLight(0.6F)
+         .occlusion(0.4F);
+   }
+
+   private static Canvas eyeCanvas() {
+      Canvas c = new Canvas(96, 96);
+      float ex = 48.0F;
+      float ey = 50.0F;
+      Shape2D ball = Shape2D.ellipse(ex, ey, 21.0F, 20.0F);
+      c.fill(ball.inflate(4.0F), 1428832344, 3.0F);
+      c.fill(ball, Paint2D.radial(ex - 4.5F, ey - 6.0F, 26.0F, new int[]{-14011322, -16316147}));
+      c.fill(Shape2D.circle(ex - 7.5F, ey - 7.0F, 5.6F), -1);
+      c.fill(Shape2D.circle(ex + 7.5F, ey + 8.0F, 2.4F), -1325400065);
+      c.fill(Shape2D.arc(ex, ey + 2.0F, 22.0F, 200.0F, 340.0F, 4.0F), -2144713630, 2.0F);
+      return c;
+   }
+
+   private static Decal eye(Canvas c, float s) {
+      return Decal.project(c, s * 3.3F, 20.1F, 10.2F, s * 0.84F, 0.36F, 0.4F, 0.0F, 1.0F, 0.0F, 2.2F, 2.2F).depth(1.2F, 1.2F).maxAngle(75.0F).flatLight(0.7F);
+   }
+
+   private static Canvas gillCanvas() {
+      Canvas c = new Canvas(120, 120);
+
+      for (int i = 0; i < 5; i++) {
+         float gx = 16.0F + i * 22.0F;
+         float len = 42.0F - i * 3.0F;
+         c.fill(Shape2D.curve(gx, 58.0F - len, gx + 7.0F, 58.0F, gx, 58.0F + len, 3.4F, 3.4F), -802799780);
+      }
+
+      return c;
+   }
+
+   private static Decal gills(Canvas c, float s) {
+      return Decal.project(c, s * 5.1F, 18.5F, 6.0F, s, 0.05F, 0.2F, 0.0F, 1.0F, 0.0F, 2.8F, 2.8F).depth(1.5F, 1.5F);
+   }
+
+   private static float mouthX(float a) {
+      return 142.0F + a * 284.0F / 152.0F;
+   }
+
+   private static float arch(float a) {
+      float k = Math.min(1.0F, Math.abs(a) / 74.0F);
+      float z = 11.0F - 3.6F * (float)Math.pow(k, 1.8);
+      return 60.0F - (z - 9.45F) * 25.0F;
+   }
+
+   private static float gape(float a) {
+      float k = Math.min(1.0F, Math.abs(a) / 74.0F);
+      return 15.000001F * (1.0F - k * k);
+   }
+
+   private static Decal mouth() {
+      Canvas c = new Canvas(284, 120);
+      float px2deg = 0.53521127F;
+      float[] mid = new float[284];
+      float[] half = new float[284];
+      float[] norm = new float[284];
+
+      for (int i = 0; i < 284; i++) {
+         float a = (i + 0.5F - 142.0F) * px2deg;
+         float slope = (arch(a + 0.5F) - arch(a - 0.5F)) * px2deg;
+         mid[i] = arch(a);
+         half[i] = Math.abs(a) > 75.0F ? -1.0F : gape(a);
+         norm[i] = 1.0F / (float)Math.sqrt(1.0F + slope * slope);
+      }
+
+      Shape2D open = Shape2D.field((px, py) -> {
+         int ix = Math.max(0, Math.min(283, (int)px));
+         return half[ix] < 0.0F ? 4.0F : (Math.abs(py - mid[ix]) - half[ix]) * norm[ix];
+      }, mouthX(-76.0F), 3.0F, mouthX(76.0F), 117.0F);
+      c.fill(open, Paint2D.linear(0.0F, 0.0F, 0.0F, 120.0F, new int[]{-10872282, -12972264}));
+      float lip = 0.75F;
+      float least = 2.5F;
+
+      for (int i = -4; i <= 4; i++) {
+         float a = i * 15.0F;
+         float hh = gape(a);
+         if (!(hh < least)) {
+            Shape2D top = Shape2D.polygon(
+               new float[]{
+                  mouthX(a - 6.0F),
+                  arch(a - 6.0F) - gape(a - 6.0F) - lip,
+                  mouthX(a + 6.0F),
+                  arch(a + 6.0F) - gape(a + 6.0F) - lip,
+                  mouthX(a),
+                  arch(a) + hh * 0.5F
+               }
+            );
+            c.fill(top.intersect(open), -263436);
+            float b = a + 7.5F;
+            float bh = gape(b);
+            if (!(bh < least) && i != 4) {
+               Shape2D bottom = Shape2D.polygon(
+                  new float[]{
+                     mouthX(b - 5.0F),
+                     arch(b - 5.0F) + gape(b - 5.0F) + lip,
+                     mouthX(b + 5.0F),
+                     arch(b + 5.0F) + gape(b + 5.0F) + lip,
+                     mouthX(b),
+                     arch(b) - bh * 0.35F
+                  }
+               );
+               c.fill(bottom.intersect(open), -1185056);
+            }
+         }
+      }
+
+      c.fill(open.outline(2.5F), -15194566);
+      return Decal.wrap(c, 0.0F, 18.35F, 10.25F, 0.0F, 0.0F, 1.0F, 0.0F, -1.0F, 0.0F, 152.0F, 4.8F).maxAngle(80.0F).flatLight(1.0F).occlusion(0.3F);
+   }
+}
