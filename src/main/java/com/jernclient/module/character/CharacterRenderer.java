@@ -194,8 +194,8 @@ final class CharacterRenderer {
 
    private static float pitch(PlayerEntityRenderState state, PartMesh part, float xRot) {
       float out = part.swingPitch(xRot, walk(state, part.bone), weight(state, part.bone));
-      if (part.jointed && part.bone.leg() && state.isInSneakingPose && !state.isCrawling) {
-         out -= 0.5F * (1.0F - state.crawlingAnimationProgress);
+      if (part.jointed && part.bone.leg() && state.isInSneakingPose) {
+         out -= 0.5F;
       }
 
       return out;
@@ -232,7 +232,7 @@ final class CharacterRenderer {
 
    private static float weight(PlayerEntityRenderState state, Bone bone) {
       if (bone.leg()) {
-         return state.isCrawling ? 0.0F : 1.0F - state.crawlingAnimationProgress;
+         return 1.0F;
       }
 
       if (!bone.arm()) {
@@ -245,21 +245,14 @@ final class CharacterRenderer {
          return 0.0F;
       }
 
-      float share = switch (pose) {
+      return switch (pose) {
          case EMPTY -> 1.0F;
          case ITEM, BLOCK, BOW_AND_ARROW, CROSSBOW_CHARGE -> 0.5F;
          default -> 0.0F;
       };
-      return state.useItemHand != null ? share : share * (1.0F - state.crawlingAnimationProgress);
    }
 
    private static void lift(MatrixStack stack, PlayerEntityRenderState state, CharacterModel model) {
-      if (state.isCrawling) {
-         float rise = 12.0F - model.scale * model.hipY;
-         if (rise != 0.0F) {
-            stack.translate(0.0F, -rise / 16.0F, 0.0F);
-         }
-      }
    }
 
    private static void chain(MatrixStack stack, PlayerEntityModel pm, CharacterModel model, int index, float[] angles, boolean rotate, ModelPart hand, float[] pitch) {
