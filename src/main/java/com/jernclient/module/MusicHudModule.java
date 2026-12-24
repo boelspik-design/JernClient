@@ -8,6 +8,7 @@ import com.jernclient.gui.Gfx;
 import com.jernclient.gui.Theme;
 import com.jernclient.render.HudOverlay;
 import com.jernclient.setting.BoolSetting;
+import com.jernclient.setting.ModeSetting;
 import com.jernclient.setting.NumberSetting;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gl.RenderPipelines;
@@ -38,12 +39,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Shows the currently playing song, full album art, progress, and smooth synced lyrics. */
+/** Shows the currently playing song, album art, progress, and synced lyrics (Classic or Floating style). */
 public final class MusicHudModule extends Module implements HudOverlay {
-    private final NumberSetting posX = add(new NumberSetting("X", 10, 0, 1000, 2));
-    private final NumberSetting posY = add(new NumberSetting("Y", 10, 0, 600, 2));
+    private final ModeSetting style = add(new ModeSetting("Style", "Floating", "Classic", "Floating"));
+    private final NumberSetting posX = add(new NumberSetting("X", 14, 0, 1000, 2));
+    private final NumberSetting posY = add(new NumberSetting("Y", 14, 0, 600, 2));
     private final NumberSetting width = add(new NumberSetting("Width", 220, 170, 320, 5));
-    private final BoolSetting showLyrics = add(new BoolSetting("Show lyrics area", true));
+    private final BoolSetting showLyrics = add(new BoolSetting("Show lyrics", true));
     private final BoolSetting hideWhenPaused = add(new BoolSetting("Hide when idle", false));
 
     private static volatile String trackTitle = "Nothing playing";
@@ -77,7 +79,7 @@ public final class MusicHudModule extends Module implements HudOverlay {
     private static ScheduledExecutorService executor;
 
     public MusicHudModule() {
-        super("Music HUD", "Shows what you're listening to on Spotify or YouTube Music.", Category.VISUALS, false);
+        super("Music HUD", "Shows what you're listening to. Switch between Classic and Floating styles in settings.", Category.VISUALS, false);
         startPoller();
     }
 
@@ -93,7 +95,6 @@ public final class MusicHudModule extends Module implements HudOverlay {
             return t;
         });
 
-        // Poll every 1s for tighter lyric sync
         executor.scheduleAtFixedRate(MusicHudModule::pollWindowsMedia, 0, 1, TimeUnit.SECONDS);
     }
 
@@ -325,6 +326,26 @@ public final class MusicHudModule extends Module implements HudOverlay {
         matrices.popMatrix();
     }
 
+    /** Renders the floating karaoke-style line with a glowing cyan left-to-right sweep. */
+    private static void drawKaraokeLine(DrawContext ctx, String text, int x, int y, float progress, float alpha) {
+        int totalW = Gfx.width(text);
+        int fillW = Math.round(totalW * Math.max(0f, Math.min(1f, progress)));
+
+        // Subtle dark drop shadow for readability directly over gameplay
+        boldText(ctx, text, x + 1, y + 1, Theme.alpha(0xFF000000, 0.65f * alpha));
+
+        // Base un-sung white text
+        boldText(ctx, text, x, y, Theme.alpha(Theme.WHITE, alpha));
+
+        // Sweeping glowing cyan highlight clipped to progress width
+        if (fillW > 0) {
+            ctx.enableScissor(x - 1, y - 2, x + fillW, y + 12);
+            boldText(ctx, text, x, y, Theme.alpha(Theme.ELECTRIC, 0.30f * alpha));
+            boldText(ctx, text, x, y, Theme.alpha(Theme.ELECTRIC, alpha));
+            ctx.disableScissor();
+        }
+    }
+
     @Override
     public void renderOverlay(DrawContext ctx, MinecraftClient mc, float delta) {
         if (hideWhenPaused.get() && !isPlaying) return;
@@ -353,20 +374,25 @@ public final class MusicHudModule extends Module implements HudOverlay {
         int w = width.intValue();
         int pad = 12;
         boolean lyrics = showLyrics.get();
-        int h = lyrics ? 120 : 74;
+        boolean floating = "Floating".equalsIgnoreCase(style.get());
+        int cardH = (lyrics && !floating) ? 120 : 70;
 
-        // Clean borderless translucent rounded card
-        Gfx.roundRect(ctx, x, y, w, h, 8, Theme.alpha(Theme.BG_SECOND, 0.88f));
+        // Player card
+        if (floating) {
+            Gfx.bubbleCard(ctx, x, y, w, cardH, 12, Theme.alpha(Theme.BG_SECOND, 0.84f), Theme.ELECTRIC);
+        } else {
+            Gfx.roundRect(ctx, x, y, w, cardH, 8, Theme.alpha(Theme.BG_SECOND, 0.88f));
+        }
 
-        // 1. Top row: Full-resolution Album Art + Bold Title/Artist + Equalizer
+        // 1. Top row: Album Art + Bold Title/Artist + Equalizer
         int iconSize = 34;
         int ix = x + pad;
-        int iy = y + pad;
+        int iy = y + (floating ? 10 : pad);
         if (hasCover && coverW > 0 && coverH > 0) {
-            Gfx.roundRect(ctx, ix - 1, iy - 1, iconSize + 2, iconSize + 2, 4, Theme.alpha(0xFF000000, 0.35f));
+            Gfx.roundRect(ctx, ix - 1, iy - 1, iconSize + 2, iconSize + 2, floating ? 6 : 4, Theme.alpha(0xFF000000, 0.35f));
             ctx.drawTexture(RenderPipelines.GUI_TEXTURED, COVER_ID, ix, iy, 0f, 0f, iconSize, iconSize, coverW, coverH, coverW, coverH);
         } else {
-            Gfx.roundRect(ctx, ix, iy, iconSize, iconSize, 6, Theme.alpha(Theme.ELECTRIC, 0.14f));
+            Gfx.roundRect(ctx, ix, iy, iconSize, iconSize, floating ? 17 : 6, Theme.alpha(Theme.ELECTRIC, 0.14f));
             Gfx.textCentered(ctx, isPlaying ? "♪" : "II", ix + iconSize / 2, iy + 13, Theme.ELECTRIC);
         }
 
@@ -391,7 +417,7 @@ public final class MusicHudModule extends Module implements HudOverlay {
         // 2. Middle row: Elapsed time — smooth progress bar — Total duration
         String posStr = formatTime((long) Math.floor(smoothPosSec));
         String durStr = durationSec > 0 ? formatTime((long) Math.floor(durationSec)) : "--:--";
-        int timeY = iy + iconSize + 10;
+        int timeY = iy + iconSize + (floating ? 9 : 10);
 
         Gfx.text(ctx, posStr, x + pad, timeY, Theme.alpha(0xFFB8C7D9, 0.85f));
         Gfx.textRight(ctx, durStr, x + w - pad, timeY, Theme.alpha(0xFFB8C7D9, 0.85f));
@@ -408,42 +434,74 @@ public final class MusicHudModule extends Module implements HudOverlay {
             Gfx.roundRect(ctx, barX, barY, fillW, 2, 1, Theme.ELECTRIC);
         }
 
-        // 3. Bottom row: Real synced lyrics with smooth cubic slide-up + fade-in
-        if (lyrics) {
+        if (!lyrics) return;
+
+        List<LyricLine> list = syncedLyrics;
+        if (list.isEmpty()) {
+            lastLyricIdx = -1;
+            if (!floating) {
+                Gfx.text(ctx, trimToWidth(fetchingLyrics ? "Loading lyrics..." : "No synced lyrics", w - pad * 2),
+                        x + pad, timeY + 32, Theme.alpha(0xFFB8C7D9, 0.50f));
+            }
+            return;
+        }
+
+        int idx = 0;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).timeSec <= smoothPosSec + 0.08) idx = i;
+            else break;
+        }
+        if (idx != lastLyricIdx) {
+            lastLyricIdx = idx;
+            lyricChangeMs = System.currentTimeMillis();
+        }
+
+        float rawT = Math.min(1.0f, (System.currentTimeMillis() - lyricChangeMs) / 320.0f);
+        float ease = 1.0f - (float) Math.pow(1.0 - rawT, 3);
+        int slideOffset = Math.round((1.0f - ease) * (floating ? 10.0f : 8.0f));
+
+        if (floating) {
+            // 3A. Floating lyrics stack directly on screen with karaoke cyan sweep
+            double lineStart = list.get(idx).timeSec;
+            double lineEnd = (idx + 1 < list.size()) ? list.get(idx + 1).timeSec : Math.max(lineStart + 3.0, durationSec);
+            double lineDur = Math.max(0.5, lineEnd - lineStart);
+            float karaokeProg = (float) ((smoothPosSec - lineStart) / lineDur);
+
+            int ly = y + cardH + 14;
+            int lineSpacing = 14;
+            int maxLyricW = Math.max(w + 60, 260);
+            int[] offsets = {-1, 0, 1, 2, 3, 4, 5};
+            float[] alphas = {0.42f, 1.0f, 0.78f, 0.62f, 0.46f, 0.30f, 0.16f};
+
+            for (int k = 0; k < offsets.length; k++) {
+                int lineIdx = idx + offsets[k];
+                if (lineIdx < 0 || lineIdx >= list.size()) continue;
+                String text = trimToWidth(list.get(lineIdx).text, maxLyricW);
+                int rowY = ly + k * lineSpacing + slideOffset;
+                float a = alphas[k];
+
+                if (offsets[k] == 0) {
+                    drawKaraokeLine(ctx, text, x + 2, rowY, karaokeProg, a);
+                } else {
+                    Gfx.text(ctx, text, x + 3, rowY + 1, Theme.alpha(0xFF000000, 0.50f * a));
+                    Gfx.text(ctx, text, x + 2, rowY, Theme.alpha(Theme.SILVER, a));
+                }
+            }
+        } else {
+            // 3B. Classic mode (3 lines inside the card)
             int ly = timeY + 19;
             int maxLyricW = w - pad * 2;
-            List<LyricLine> list = syncedLyrics;
-            if (!list.isEmpty()) {
-                int idx = 0;
-                for (int i = 0; i < list.size(); i++) {
-                    if (list.get(i).timeSec <= smoothPosSec + 0.08) idx = i;
-                    else break;
-                }
+            String prev = idx > 0 ? list.get(idx - 1).text : "";
+            String curr = list.get(idx).text;
+            String next = idx + 1 < list.size() ? list.get(idx + 1).text : "";
 
-                if (idx != lastLyricIdx) {
-                    lastLyricIdx = idx;
-                    lyricChangeMs = System.currentTimeMillis();
-                }
+            int prevAlpha = Math.max(20, Math.round(95 * (0.4f + 0.6f * ease)));
+            int mainAlpha = Math.max(30, Math.round(255 * ease));
+            int nextAlpha = Math.max(20, Math.round(105 * (0.4f + 0.6f * ease)));
 
-                float rawT = Math.min(1.0f, (System.currentTimeMillis() - lyricChangeMs) / 320.0f);
-                float ease = 1.0f - (float) Math.pow(1.0 - rawT, 3);
-                int slideOffset = Math.round((1.0f - ease) * 8.0f);
-
-                String prev = idx > 0 ? list.get(idx - 1).text : "";
-                String curr = list.get(idx).text;
-                String next = idx + 1 < list.size() ? list.get(idx + 1).text : "";
-
-                int prevAlpha = Math.max(20, Math.round(95 * (0.4f + 0.6f * ease)));
-                int mainAlpha = Math.max(30, Math.round(255 * ease));
-                int nextAlpha = Math.max(20, Math.round(105 * (0.4f + 0.6f * ease)));
-
-                Gfx.text(ctx, trimToWidth(prev, maxLyricW), x + pad, ly + slideOffset, (prevAlpha << 24) | 0xB8C7D9);
-                boldText(ctx, trimToWidth(curr, maxLyricW), x + pad, ly + 13 + slideOffset, (mainAlpha << 24) | 0xFFFFFF);
-                Gfx.text(ctx, trimToWidth(next, maxLyricW), x + pad, ly + 26 + slideOffset, (nextAlpha << 24) | 0xB8C7D9);
-            } else {
-                lastLyricIdx = -1;
-                Gfx.text(ctx, trimToWidth(fetchingLyrics ? "Loading lyrics..." : "No synced lyrics", maxLyricW), x + pad, ly + 13, Theme.alpha(0xFFB8C7D9, 0.50f));
-            }
+            Gfx.text(ctx, trimToWidth(prev, maxLyricW), x + pad, ly + slideOffset, (prevAlpha << 24) | 0xB8C7D9);
+            boldText(ctx, trimToWidth(curr, maxLyricW), x + pad, ly + 13 + slideOffset, (mainAlpha << 24) | 0xFFFFFF);
+            Gfx.text(ctx, trimToWidth(next, maxLyricW), x + pad, ly + 26 + slideOffset, (nextAlpha << 24) | 0xB8C7D9);
         }
     }
 }
