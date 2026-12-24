@@ -15,7 +15,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(HeldItemRenderer.class)
 public class HeldItemRendererMixin {
-    @Inject(method = "renderFirstPersonItem", at = @At("HEAD"))
+    @Inject(method = "renderFirstPersonItem", at = @At("HEAD"), require = 0)
     private void jernclient$csKnifeTransform(
             AbstractClientPlayerEntity player,
             float tickProgress,
@@ -28,7 +28,7 @@ public class HeldItemRendererMixin {
             VertexConsumerProvider vertexConsumers,
             int light,
             CallbackInfo ci) {
-        if (player == null || item == null || item.isEmpty()) return;
+        if (player == null || item == null || item.isEmpty() || matrices == null) return;
         Arm arm = hand == Hand.MAIN_HAND ? player.getMainArm() : player.getMainArm().getOpposite();
         CsKnifeModule.applyTransform(matrices, item, arm);
     }
