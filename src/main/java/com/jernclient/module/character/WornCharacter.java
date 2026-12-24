@@ -4,6 +4,7 @@ import com.jernclient.module.character.kit.CharacterModel;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.minecraft.client.render.RenderLayer;
+import net.minecraft.client.render.RenderLayers;
 import net.minecraft.util.Identifier;
 
 @Environment(EnvType.CLIENT)
@@ -15,8 +16,8 @@ public final class WornCharacter {
 
    WornCharacter(CharacterModel model, Identifier texture) {
       this.model = model;
-      this.solid = RenderLayer.getEntityCutoutNoCull(texture);
-      this.decal = RenderLayer.getEntityDecal(texture);
-      this.ghost = RenderLayer.getEntityTranslucent(texture);
+      this.solid = RenderLayers.getEntityCutoutNoCull(texture);
+      this.decal = RenderLayers.getEntityDecal(texture);
+      this.ghost = RenderLayers.getEntityTranslucent(texture);
    }
 }
