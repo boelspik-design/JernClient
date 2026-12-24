@@ -43,7 +43,7 @@ public final class TungTungSahur extends CharacterDesign {
    }
 
    protected void define(Rig rig) {
-      rig.scale(1.0F).outline(-12967406, 0.16F).occlusion(0.3F).firstPersonArms(false);
+      rig.scale(1.0F).outline(-12967406, 0.0F).occlusion(0.3F).firstPersonArms(false);
       rig.part(Bone.HEAD).pivot(0.0F, 12.5F, 0.0F);
       Part upright = rig.extra("upright", Bone.HEAD).motion(Motion.none().hang(1.0F).limit(100.0F));
       rig.extra("log", upright)
