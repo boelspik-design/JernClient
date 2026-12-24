@@ -3,8 +3,10 @@ package com.jernclient.module.character;
 import com.jernclient.core.Category;
 import com.jernclient.core.Module;
 import com.jernclient.module.FreecamModule;
+import com.jernclient.module.character.kit.CharacterBuilder;
 import com.jernclient.module.character.kit.CharacterDesign;
 import com.jernclient.module.character.kit.CharacterModel;
+import com.jernclient.module.character.kit.Detail;
 import com.jernclient.setting.BoolSetting;
 import java.lang.ref.WeakReference;
 import java.util.List;
@@ -135,9 +137,9 @@ public final class CharacterModule extends Module {
          return null;
       }
       return WORN_CACHE.computeIfAbsent(design, d -> {
-         CharacterModel model = d.model();
-         Identifier texture = d.texture();
-         return (model != null && texture != null) ? new WornCharacter(model, texture) : null;
+         CharacterModel model = CharacterBuilder.build(d, Detail.values()[0]);
+         Identifier texture = Identifier.of("jernclient", "character/" + d.id());
+         return new WornCharacter(model, texture);
       });
    }
 }
