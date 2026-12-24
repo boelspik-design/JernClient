@@ -2,7 +2,7 @@ package com.jernclient.mixin;
 
 import com.jernclient.module.CsKnifeModule;
 import net.minecraft.client.network.AbstractClientPlayerEntity;
-import net.minecraft.client.render.VertexConsumerProvider;
+import net.minecraft.client.render.command.OrderedRenderCommandQueue;
 import net.minecraft.client.render.item.HeldItemRenderer;
 import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.item.ItemStack;
@@ -25,7 +25,7 @@ public class HeldItemRendererMixin {
             ItemStack item,
             float equipProgress,
             MatrixStack matrices,
-            VertexConsumerProvider vertexConsumers,
+            OrderedRenderCommandQueue queue,
             int light,
             CallbackInfo ci) {
         if (player == null || item == null || item.isEmpty() || matrices == null) return;
