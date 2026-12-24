@@ -65,7 +65,7 @@ public final class Tralalero extends CharacterDesign {
    }
 
    protected void define(Rig rig) {
-      rig.scale(1.0F).outline(-15194566, 0.16F).occlusion(0.5F).firstPersonArms(false);
+      rig.scale(1.0F).outline(-15194566, 0.0F).occlusion(0.5F).firstPersonArms(false);
       rig.part(Bone.BODY).pivot(0.0F, 15.9F, 0.0F);
       Shape trunk = Shapes.field(Tralalero::loft, -5.8F, 11.7F, -14.6F, 5.8F, 24.099998F, 14.2F);
       Shape above = Shapes.field((x, y, z) -> bellyLine(z) - y, -6.0F, 10.9F, -14.0F, 6.0F, 24.9F, 15.0F);
@@ -79,7 +79,7 @@ public final class Tralalero extends CharacterDesign {
          .shape(body)
          .resolution(1.2F)
          .detail(0.78F)
-         .outline(0.1F)
+         .outline(0.0F)
          .neck(0.0F, 17.9F, 6.8F, 0.0F, 0.0F, 1.0F, 3.0F)
          .look(0.45F, 0.45F, 28.0F)
          .motion(Motion.none().idle(0.7F, 0.8F, 0.0F, 0.28F).walk(2.0F, 0.0F, 4.0F, 1.0F).follow(Bone.HEAD, 0.25F).spring(70.0F, 10.0F).limit(12.0F))
