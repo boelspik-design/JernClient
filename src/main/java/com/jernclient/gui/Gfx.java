@@ -6,7 +6,7 @@ import net.minecraft.client.gui.DrawContext;
 import net.minecraft.util.Identifier;
 
 /**
- * Thin drawing layer with fast anti-aliased lines, rounded rectangles,
+ * Thin drawing layer with fast anti-aliased lines, smooth SDF rounded rectangles,
  * and bubbly glossy card/pill helpers.
  */
 public final class Gfx {
@@ -71,17 +71,26 @@ public final class Gfx {
         return (na << 24) | (color & 0x00FFFFFF);
     }
 
-    /** Filled rounded rectangle with anti-aliased corners. */
+    /**
+     * Smooth, anti-aliased rounded rectangle using signed-distance coverage.
+     * Eliminates the stair-stepped pixel-art edges on corners and circles.
+     */
     public static void roundRect(DrawContext c, int x, int y, int w, int h, int r, int color) {
+        if (w <= 0 || h <= 0) return;
         r = Math.max(0, Math.min(r, Math.min(w, h) / 2));
         if (r == 0) { rect(c, x, y, w, h, color); return; }
-        rect(c, x, y + r, w, h - 2 * r, color);
+
+        // Solid middle body
+        if (h - 2 * r > 0) {
+            rect(c, x, y + r, w, h - 2 * r, color);
+        }
+
+        // Anti-aliased top & bottom corner bands (2px feather)
         for (int i = 0; i < r; i++) {
             double dy = r - i - 0.5;
             double dx = Math.sqrt(Math.max(0.0, r * r - dy * dy));
             double exactInset = r - dx;
             int innerInset = (int) Math.ceil(exactInset);
-            double edgeAlpha = innerInset - exactInset;
 
             // Solid inner span
             int innerW = w - 2 * innerInset;
@@ -89,37 +98,51 @@ public final class Gfx {
                 rect(c, x + innerInset, y + i, innerW, 1, color);
                 rect(c, x + innerInset, y + h - 1 - i, innerW, 1, color);
             }
-            // Anti-aliased edge pixels
-            if (edgeAlpha > 0.02 && innerInset > 0) {
-                int ec = withAlpha(color, edgeAlpha);
-                int left = x + innerInset - 1;
-                int right = x + w - innerInset;
-                c.fill(left, y + i, left + 1, y + i + 1, ec);
-                c.fill(right, y + i, right + 1, y + i + 1, ec);
-                c.fill(left, y + h - 1 - i, left + 1, y + h - i, ec);
-                c.fill(right, y + h - 1 - i, right + 1, y + h - i, ec);
+
+            // 2-pixel smooth SDF feather on left & right edges
+            for (int px = Math.max(0, innerInset - 2); px < innerInset; px++) {
+                double pdist = Math.hypot((r - (px + 0.5)), dy) - r;
+                // Smooth linear coverage over ~1.4px transition zone
+                double cov = 1.0 - (pdist + 0.5) / 1.4;
+                if (cov > 0.02) {
+                    int ec = withAlpha(color, cov);
+                    int right = x + w - 1 - px;
+                    c.fill(x + px, y + i, x + px + 1, y + i + 1, ec);
+                    c.fill(right, y + i, right + 1, y + i + 1, ec);
+                    c.fill(x + px, y + h - 1 - i, x + px + 1, y + h - i, ec);
+                    c.fill(right, y + h - 1 - i, right + 1, y + h - i, ec);
+                }
             }
         }
     }
 
-    /** Glossy capsule pill with soft outer glow and top sheen. */
+    /** Soft vertical gradient rounded pill with a cushioned top sheen. */
     public static void bubblePill(DrawContext c, int x, int y, int w, int h, int color, float glowAlpha) {
         int r = h / 2;
         if (glowAlpha > 0.01f) {
-            roundRect(c, x - 2, y - 1, w + 4, h + 3, r + 2, Theme.alpha(color, glowAlpha));
+            roundRect(c, x - 3, y - 2, w + 6, h + 4, r + 2, Theme.alpha(color, glowAlpha * 0.45f));
+            roundRect(c, x - 1, y - 1, w + 2, h + 2, r + 1, Theme.alpha(color, glowAlpha));
         }
         roundRect(c, x, y, w, h, r, color);
-        int glossH = Math.max(2, h / 3);
-        roundRect(c, x + 4, y + 1, Math.max(0, w - 8), glossH, r, Theme.alpha(0xFFFFFFFF, 0.16f));
+
+        // Soft two-step gradient gloss instead of a hard flat strip
+        int glossH = Math.max(2, h / 2);
+        roundRect(c, x + 2, y + 1, Math.max(0, w - 4), glossH, r, Theme.alpha(0xFFFFFFFF, 0.14f));
+        roundRect(c, x + 5, y + 1, Math.max(0, w - 10), Math.max(1, glossH / 2), r, Theme.alpha(0xFFFFFFFF, 0.12f));
     }
 
-    /** Cushioned bubbly card with drop shadow, subtle halo, and top gloss. */
+    /** Cushioned bubbly card with a soft 2-step shadow, smooth halo, and gentle top gloss. */
     public static void bubbleCard(DrawContext c, int x, int y, int w, int h, int r, int bgColor, int accentColor) {
-        roundRect(c, x + 1, y + 4, w, h, r, 0x4D000000);
+        // Two-step soft drop shadow
+        roundRect(c, x + 1, y + 5, w, h, r + 1, 0x26000000);
+        roundRect(c, x + 1, y + 3, w, h, r, 0x38000000);
+        // Smooth glowing outer halo
         roundRect(c, x - 1, y - 1, w + 2, h + 2, r + 1, Theme.alpha(accentColor, 0.22f));
+        // Main card fill
         roundRect(c, x, y, w, h, r, bgColor);
-        int sheenH = Math.max(3, Math.min(7, h / 5));
-        roundRect(c, x + Math.max(6, r / 2), y + 2, Math.max(0, w - Math.max(12, r)), sheenH, sheenH / 2, Theme.alpha(0xFFFFFFFF, 0.08f));
+        // Soft curved inner sheen at the top
+        int sheenH = Math.max(4, Math.min(10, h / 4));
+        roundRect(c, x + 4, y + 1, Math.max(0, w - 8), sheenH, Math.min(r, sheenH), Theme.alpha(0xFFFFFFFF, 0.06f));
     }
 
     /** Thin V-shaped chevron used for collapse arrows. */
