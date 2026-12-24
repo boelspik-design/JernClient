@@ -11,6 +11,9 @@
   "entrypoints": {
     "client": ["com.jernclient.JernClient"]
   },
+  "mixins": [
+    "jernclient.mixins.json"
+  ],
   "depends": {
     "fabricloader": ">=0.18.0",
     "minecraft": "~1.21.11",
