@@ -6,7 +6,9 @@
   "client": [
     "EntityGlowMixin",
     "HeldItemRendererMixin",
-    "PlayerEntityRenderStateMixin"
+    "PlayerEntityRenderStateMixin",
+    "PlayerEntityRendererMixin",
+    "LivingEntityRendererMixin"
   ],
   "injectors": {
     "defaultRequire": 0
