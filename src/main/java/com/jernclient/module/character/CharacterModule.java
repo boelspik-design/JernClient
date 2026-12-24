@@ -19,6 +19,8 @@ import net.minecraft.client.render.entity.feature.FeatureRenderer;
 import net.minecraft.client.render.entity.state.EntityRenderState;
 import net.minecraft.client.render.entity.state.LivingEntityRenderState;
 import net.minecraft.client.render.entity.state.PlayerEntityRenderState;
+import net.minecraft.client.texture.NativeImage;
+import net.minecraft.client.texture.NativeImageBackedTexture;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.util.Identifier;
 
@@ -76,7 +78,7 @@ public final class CharacterModule extends Module {
       return FreecamModule.active != null;
    }
 
-  public static void extract(AbstractClientPlayerEntity entity, PlayerEntityRenderState state) {
+   public static void extract(AbstractClientPlayerEntity entity, PlayerEntityRenderState state) {
       if (!(state instanceof CharacterHolder holder)) {
          return;
       }
@@ -139,7 +141,25 @@ public final class CharacterModule extends Module {
       return WORN_CACHE.computeIfAbsent(design, d -> {
          CharacterModel model = CharacterBuilder.build(d, Detail.values()[0]);
          Identifier texture = Identifier.of("jernclient", "character/" + d.id());
+         registerAtlas(texture, model);
          return new WornCharacter(model, texture);
       });
+   }
+
+   private static void registerAtlas(Identifier id, CharacterModel model) {
+      int w = model.atlasWidth;
+      int h = model.atlasHeight;
+      int[] px = model.atlasMips[0];
+      NativeImage image = new NativeImage(NativeImage.Format.RGBA, w, h, false);
+
+      for (int y = 0; y < h; y++) {
+         int row = y * w;
+         for (int x = 0; x < w; x++) {
+            image.setColorArgb(x, y, px[row + x]);
+         }
+      }
+
+      NativeImageBackedTexture tex = new NativeImageBackedTexture(() -> id.toString(), image);
+      MinecraftClient.getInstance().getTextureManager().registerTexture(id, tex);
    }
 }
