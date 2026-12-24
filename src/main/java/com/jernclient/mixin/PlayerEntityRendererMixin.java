@@ -24,7 +24,7 @@ public abstract class PlayerEntityRendererMixin extends LivingEntityRenderer<Abs
       this.addFeature(new CharacterLayer(this));
    }
 
-   @Inject(method = "updateRenderState(Lnet/minecraft/client/network/AbstractClientPlayerEntity;Lnet/minecraft/client/render/entity/state/PlayerEntityRenderState;F)V", at = @At("TAIL"))
+   @Inject(method = "updateRenderState", at = @At("TAIL"))
    private void jernclient$extractCharacter(AbstractClientPlayerEntity entity, PlayerEntityRenderState state, float tickDelta, CallbackInfo ci) {
       CharacterModule.extract(entity, state);
    }
