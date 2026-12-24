@@ -21,7 +21,7 @@ final class CharacterJoints {
    }
 
    static float angle(PlayerEntityRenderState state, Bone bone, float swing) {
-      float fade = !state.gliding && !state.isSwimming ? 1.0F : 0.0F;
+      float fade = !state.isSwimming ? 1.0F : 0.0F;
       if (fade <= 0.0F) {
          return 0.0F;
       } else if (bone.leg()) {
