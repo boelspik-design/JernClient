@@ -451,8 +451,8 @@ final class CharacterRenderer {
       for (int q = 0; q < quads.length; q++) {
          int v = quads[q];
          int o = v * 6;
-         int c = alpha == 255 ? color[v] : color[v] & 16777215 | alpha << 24;
-         int l = glow != null && glow[v] != 0 ? 15728880 : light;
+         int c = 0xFFFFFFFF;
+         int l = 15728880;
          out.vertex(buf[o], buf[o + 1], buf[o + 2], c, uv[v * 2], uv[v * 2 + 1], overlay, l, buf[o + 3], buf[o + 4], buf[o + 5]);
       }
    }
