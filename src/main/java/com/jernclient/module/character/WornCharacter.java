@@ -16,8 +16,8 @@ public final class WornCharacter {
 
    WornCharacter(CharacterModel model, Identifier texture) {
       this.model = model;
-      this.solid = RenderLayers.getEntityCutoutNoCull(texture);
-      this.decal = RenderLayers.getEntityDecal(texture);
-      this.ghost = RenderLayers.getEntityTranslucent(texture);
+      this.solid = RenderLayers.entityCutoutNoCull(texture);
+      this.decal = RenderLayers.entityDecal(texture);
+      this.ghost = RenderLayers.entityTranslucent(texture);
    }
 }
