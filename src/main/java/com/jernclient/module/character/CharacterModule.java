@@ -76,7 +76,7 @@ public final class CharacterModule extends Module {
       return FreecamModule.active != null;
    }
 
-   static void extract(AbstractClientPlayerEntity entity, PlayerEntityRenderState state) {
+  public static void extract(AbstractClientPlayerEntity entity, PlayerEntityRenderState state) {
       if (!(state instanceof CharacterHolder holder)) {
          return;
       }
