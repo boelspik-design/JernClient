@@ -5,7 +5,12 @@
   "compatibilityLevel": "JAVA_21",
   "client": [
     "EntityGlowMixin",
-    "HeldItemRendererMixin"
+    "HeldItemRendererMixin",
+    "MixinCharacterAvatarRenderState",
+    "MixinCharacterAvatarRenderer",
+    "MixinCharacterLighting",
+    "MixinCharacterLivingEntityRenderer",
+    "MixinCharacterPlayerModel"
   ],
   "injectors": {
     "defaultRequire": 0
