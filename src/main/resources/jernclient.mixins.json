@@ -4,8 +4,7 @@
   "package": "com.jernclient.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
-    "EntityGlowMixin",
-    "HeldItemRendererMixin"
+    "EntityGlowMixin"
   ],
   "injectors": {
     "defaultRequire": 1
