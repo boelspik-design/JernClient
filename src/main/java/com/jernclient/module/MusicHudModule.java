@@ -16,9 +16,14 @@ import net.minecraft.client.texture.NativeImage;
 import net.minecraft.client.texture.NativeImageBackedTexture;
 import net.minecraft.util.Identifier;
 
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URI;
@@ -150,10 +155,11 @@ public final class MusicHudModule extends Module implements HudOverlay {
                             syncedLyrics = new ArrayList<>();
                             lastLyricIdx = -1;
                             smoothPosSec = positionSec;
+                            hasCover = false;
                             if (imgOk && COVER_FILE.exists()) {
                                 coverDirty = true;
                             } else {
-                                hasCover = false;
+                                new Thread(() -> fetchCoverFallback(newTitle, newArtist), "JernClient-CoverFallback").start();
                             }
                             fetchLyricsAsync(newTitle, newArtist, Math.round(dur));
                         } else if (imgOk && !hasCover && COVER_FILE.exists()) {
@@ -169,6 +175,38 @@ public final class MusicHudModule extends Module implements HudOverlay {
             isPlaying = false;
         } catch (Exception ignored) {
             isPlaying = false;
+        }
+    }
+
+    private static void fetchCoverFallback(String title, String artist) {
+        if ("Unknown track".equals(title)) return;
+        try {
+            String q = URLEncoder.encode(title + " " + ("Unknown artist".equals(artist) ? "" : artist), StandardCharsets.UTF_8);
+            HttpURLConnection conn = (HttpURLConnection) URI.create("https://itunes.apple.com/search?term=" + q + "&entity=song&limit=1").toURL().openConnection();
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", "JernClient-MusicHUD/1.0");
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(4000);
+            if (conn.getResponseCode() == 200) {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    StringBuilder sb = new StringBuilder();
+                    String l;
+                    while ((l = br.readLine()) != null) sb.append(l);
+                    JsonObject root = JsonParser.parseString(sb.toString()).getAsJsonObject();
+                    if (root.has("results") && root.getAsJsonArray("results").size() > 0) {
+                        JsonObject first = root.getAsJsonArray("results").get(0).getAsJsonObject();
+                        if (first.has("artworkUrl100")) {
+                            String artUrl = first.get("artworkUrl100").getAsString().replace("100x100bb", "300x300bb");
+                            try (InputStream in = URI.create(artUrl).toURL().openStream();
+                                 FileOutputStream out = new FileOutputStream(COVER_FILE)) {
+                                in.transferTo(out);
+                            }
+                            coverDirty = true;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
         }
     }
 
@@ -228,18 +266,28 @@ public final class MusicHudModule extends Module implements HudOverlay {
     private static void uploadCoverTextureIfDirty(MinecraftClient mc) {
         if (!coverDirty || !COVER_FILE.exists()) return;
         coverDirty = false;
-        try (FileInputStream fis = new FileInputStream(COVER_FILE)) {
-            NativeImage img = NativeImage.read(fis);
-            coverW = img.getWidth();
-            coverH = img.getHeight();
-            if (coverTexture != null) {
-                coverTexture.close();
+        try {
+            BufferedImage bi = ImageIO.read(COVER_FILE);
+            if (bi == null) {
+                hasCover = false;
+                return;
             }
-            coverTexture = new NativeImageBackedTexture(() -> "jernclient_music_cover", img);
-            mc.getTextureManager().registerTexture(COVER_ID, coverTexture);
-            coverTexture.upload();
-            hasCover = true;
-        } catch (Exception ignored) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            ImageIO.write(bi, "png", baos);
+            try (ByteArrayInputStream bais = new ByteArrayInputStream(baos.toByteArray())) {
+                NativeImage img = NativeImage.read(bais);
+                coverW = img.getWidth();
+                coverH = img.getHeight();
+                if (coverTexture != null) {
+                    coverTexture.close();
+                }
+                coverTexture = new NativeImageBackedTexture(() -> "jernclient_music_cover", img);
+                mc.getTextureManager().registerTexture(COVER_ID, coverTexture);
+                coverTexture.upload();
+                hasCover = true;
+            }
+        } catch (Exception e) {
+            e.printStackTrace();
             hasCover = false;
         }
     }
