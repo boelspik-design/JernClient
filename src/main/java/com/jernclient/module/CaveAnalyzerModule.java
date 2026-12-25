@@ -696,11 +696,19 @@ public final class CaveAnalyzerModule extends HudModule implements HudOverlay {
             int nonNatContainers = anyNat ? Math.max(0, containers - 3) : containers;
             int nonNatLights = (isMineshaft || isTrial || isAncient || isStronghold) ? Math.max(0, s.lights - 4) : s.lights;
 
+            // Don't treat a lone ender chest as a stash
+            boolean enderWithLoot = s.enderChests > 0
+                    && (s.shulkers > 0 || nonNatContainers >= 1 || s.hoppers >= 1);
+            boolean loneEnder = s.enderChests > 0
+                    && !enderWithLoot && s.beacons == 0 && s.underBeds == 0
+                    && s.portals == 0 && s.tier1Blocks == 0 && s.workstations == 0
+                    && s.redstone == 0 && s.furnaces == 0 && s.farms == 0;
+
             // Compute confidence % from distinct tiers and evidence (independent of scan stride)
             int conf = 0;
             int cats = 0;
             if (s.shulkers > 0) { conf += 58 + Math.min(24, (s.shulkers - 1) * 8); cats++; }
-            if (s.enderChests > 0) { conf += 48; cats++; }
+            if (s.enderChests > 0) { conf += loneEnder ? 18 : 48; cats++; }
             if (s.beacons > 0) { conf += 68; cats++; }
             if (s.underBeds > 0) { conf += 40; cats++; }
             else if (s.surfBeds > 0 && s.isSurfaceColumn && s.shulkers == 0 && s.enderChests == 0 && s.redstone == 0) { conf += 8; }
@@ -719,7 +727,7 @@ public final class CaveAnalyzerModule extends HudModule implements HudOverlay {
             if (cats >= 3) conf += 14;
             if (conf > 99) conf = 99;
 
-            boolean strongPlayer = s.shulkers > 0 || s.enderChests > 0 || s.beacons > 0
+            boolean strongPlayer = s.shulkers > 0 || enderWithLoot || s.beacons > 0
                     || s.portals > 0 || s.tier1Blocks > 0 || s.underBeds > 0
                     || s.redstone >= 2 || s.hoppers >= 2 || nonNatContainers >= 3 || s.farms >= 2;
 
@@ -734,7 +742,7 @@ public final class CaveAnalyzerModule extends HudModule implements HudOverlay {
                     tag = "BASE";
                     score = 500 + conf * 3;
                     baseCount++;
-                } else if (s.shulkers > 0 || s.enderChests > 0 || nonNatContainers >= 3
+                } else if (s.shulkers > 0 || enderWithLoot || nonNatContainers >= 3
                         || (nonNatContainers >= 1 && s.hoppers >= 1)) {
                     kind = Kind.STASH;
                     tag = "STASH";
