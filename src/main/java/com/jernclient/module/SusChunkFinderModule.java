@@ -21,12 +21,13 @@ import net.minecraft.world.chunk.WorldChunk;
 import java.util.HashMap;
 import java.util.Map;
 
+/** Sleek Sus Chunk Finder with true 3D perspective rings, smooth side-fading pillars, and pill badges. */
 public class SusChunkFinderModule extends Module implements HudOverlay {
     public final NumberSetting minScore = add(new NumberSetting("Min Score", 15, 5, 100, 1));
     public final NumberSetting maxRange = add(new NumberSetting("Range (chunks)", 8, 2, 16, 1));
-    private final ColorSetting color = add(new ColorSetting("Color", 0xFFFF3333));
-    private final NumberSetting fillOpacity = add(new NumberSetting("Fill Opacity", 20, 0, 80, 5));
+    private final ColorSetting color = add(new ColorSetting("Color", 0xFFFFCC33));
     private final NumberSetting cornerRadius = add(new NumberSetting("Corner Radius", 2.0, 0.0, 4.0, 0.5));
+    private final NumberSetting fadeDepth = add(new NumberSetting("Side Fade Depth", 36, 12, 96, 4));
     private final BoolSetting toBedrock = add(new BoolSetting("To Bedrock", true));
     private final BoolSetting showLabels = add(new BoolSetting("Labels", true));
     private final BoolSetting showTracers = add(new BoolSetting("Tracers", false));
@@ -36,7 +37,7 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
     private int scanCursor = 0;
 
     public SusChunkFinderModule() {
-        super("Sus Chunk Finder", "Highlights chunks that may contain hidden bases", Category.BASE_FINDING, false);
+        super("Sus Chunk Finder", "Highlights chunks that may contain hidden bases with smooth fading 3D borders.", Category.BASE_FINDING, false);
     }
 
     @Override
@@ -110,30 +111,10 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         return score;
     }
 
-    private void drawRoundedRing(Overlay3D o, DrawContext ctx, double x0, double z0, double x1, double z1,
-                                 double y, double r, int lineCol, int glowCol, int fillCol) {
-        int segs = 8;
-
-        if ((fillCol >>> 24) > 0) {
-            double[] p0 = o.project(x0, y, z0);
-            double[] p1 = o.project(x1, y, z0);
-            double[] p2 = o.project(x1, y, z1);
-            double[] p3 = o.project(x0, y, z1);
-            if (p0[2] > 0.08 && p1[2] > 0.08 && p2[2] > 0.08 && p3[2] > 0.08) {
-                double minX = Math.min(Math.min(p0[0], p1[0]), Math.min(p2[0], p3[0]));
-                double maxX = Math.max(Math.max(p0[0], p1[0]), Math.max(p2[0], p3[0]));
-                double minY = Math.min(Math.min(p0[1], p1[1]), Math.min(p2[1], p3[1]));
-                double maxY = Math.max(Math.max(p0[1], p1[1]), Math.max(p2[1], p3[1]));
-                int fx = Math.max(0, (int) Math.floor(minX));
-                int fy = Math.max(0, (int) Math.floor(minY));
-                int fw = Math.min(o.w, (int) Math.ceil(maxX)) - fx;
-                int fh = Math.min(o.h, (int) Math.ceil(maxY)) - fy;
-                if (fw > 2 && fh > 2 && fw < o.w && fh < o.h) {
-                    int pxRad = Math.max(2, Math.min(10, Math.min(fw, fh) / 6));
-                    Gfx.roundRect(ctx, fx, fy, fw, fh, pxRad, fillCol);
-                }
-            }
-        }
+    /** Draws a true 3D rounded ring without the broken 2D bounding-box square. */
+    private void drawRoundedRing(Overlay3D o, double x0, double z0, double x1, double z1,
+                                 double y, double r, int lineCol, int glowCol) {
+        int segs = 12;
 
         drawEdgePair(o, x0 + r, y, z0, x1 - r, y, z0, glowCol, lineCol);
         drawEdgePair(o, x1, y, z0 + r, x1, y, z1 - r, glowCol, lineCol);
@@ -167,6 +148,45 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         }
     }
 
+    /** Draws a vertical pillar that smoothly fades out in alpha from topY down to endY. */
+    private void drawFadingPillar(Overlay3D o, double x, double z, double topY, double endY, int baseCol, float maxAlpha) {
+        int steps = 12;
+        double dy = (endY - topY) / steps;
+        for (int i = 0; i < steps; i++) {
+            double yA = topY + dy * i;
+            double yB = topY + dy * (i + 1);
+            // Smooth quadratic falloff so it melts cleanly into the terrain/bottom
+            float t = 1.0f - (i / (float) steps);
+            float a = maxAlpha * t * t;
+            if (a <= 0.02f) continue;
+
+            o.line3(x, yA, z, x, yB, z, Theme.alpha(baseCol, a * 0.25f), 4);
+            o.line3(x, yA, z, x, yB, z, Theme.alpha(baseCol, a), 2);
+        }
+    }
+
+    /** Renders a clean rounded pill badge above the chunk rim. */
+    private void drawPillLabel(Overlay3D o, DrawContext ctx, String text, double x, double y, double z, int accentCol) {
+        double[] p = o.project(x, y, z);
+        if (p[2] <= 0.15) return;
+
+        int sx = (int) Math.round(p[0]);
+        int sy = (int) Math.round(p[1]);
+        int tw = Gfx.width(text);
+        int padX = 5;
+        int pillW = tw + padX * 2;
+        int pillH = 12;
+        int px = sx - pillW / 2;
+        int py = sy - pillH / 2;
+
+        if (px < -pillW || px > o.w + pillW || py < -pillH || py > o.h + pillH) return;
+
+        // Soft glowing border + dark translucent pill
+        Gfx.roundRect(ctx, px - 1, py - 1, pillW + 2, pillH + 2, 6, Theme.alpha(accentCol, 0.35f));
+        Gfx.roundRect(ctx, px, py, pillW, pillH, 5, Theme.alpha(0xFF0A0E17, 0.80f));
+        Gfx.text(ctx, text, px + padX, py + 2, Theme.alpha(accentCol, 1.0f));
+    }
+
     @Override
     public void renderOverlay(DrawContext ctx, MinecraftClient mc, float tickDelta) {
         if (!Gate.ok(mc) || mc.player == null || susChunks.isEmpty()) return;
@@ -175,15 +195,17 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         if (o == null) return;
 
         int rgb = color.rgb() & 0xFFFFFF;
-        int lineCol = 0xFF000000 | rgb;
-        int glowCol = Theme.alpha(lineCol, 0.22f);
-        float fillAlpha = fillOpacity.get().floatValue() / 100.0f;
-        int fillCol = Theme.alpha(lineCol, fillAlpha);
+        int baseCol = 0xFF000000 | rgb;
+        int topLineCol = Theme.alpha(baseCol, 0.92f);
+        int topGlowCol = Theme.alpha(baseCol, 0.20f);
+        int botLineCol = Theme.alpha(baseCol, 0.22f);
+        int botGlowCol = Theme.alpha(baseCol, 0.06f);
         double r = Math.min(cornerRadius.get(), 4.0);
 
         double topY = Math.floor(mc.player.getY());
-        double bottomY = -64.0;
-        boolean fullDepth = toBedrock.get() && topY > bottomY;
+        double depth = fadeDepth.get();
+        double bedrockY = -64.0;
+        double pillarEndY = toBedrock.get() ? Math.max(bedrockY, topY - depth) : topY - Math.min(depth, 16.0);
 
         for (Map.Entry<ChunkPos, Integer> entry : susChunks.entrySet()) {
             ChunkPos cp = entry.getKey();
@@ -195,26 +217,26 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             double cx = cp.getStartX() + 8.0;
             double cz = cp.getStartZ() + 8.0;
 
-            // Top rounded ring at player height
-            drawRoundedRing(o, ctx, x0, z0, x1, z1, topY, r, lineCol, glowCol, fillCol);
+            // Main rounded 3D rim at player height (no broken flat 2D square)
+            drawRoundedRing(o, x0, z0, x1, z1, topY, r, topLineCol, topGlowCol);
 
-            if (fullDepth) {
-                // Bottom rounded ring at bedrock (Y = -64)
-                drawRoundedRing(o, ctx, x0, z0, x1, z1, bottomY, r, lineCol, glowCol, fillCol);
+            // Smooth fading corner pillars descending from the rim
+            double d = r * (1.0 - 0.7071);
+            drawFadingPillar(o, x0 + d, z0 + d, topY, pillarEndY, baseCol, 0.85f);
+            drawFadingPillar(o, x1 - d, z0 + d, topY, pillarEndY, baseCol, 0.85f);
+            drawFadingPillar(o, x1 - d, z1 - d, topY, pillarEndY, baseCol, 0.85f);
+            drawFadingPillar(o, x0 + d, z1 - d, topY, pillarEndY, baseCol, 0.85f);
 
-                // Vertical corner pillars connecting top ring down to bedrock
-                double d = r * (1.0 - 0.7071); // sits smoothly on the rounded corner arc
-                drawEdgePair(o, x0 + d, topY, z0 + d, x0 + d, bottomY, z0 + d, glowCol, lineCol);
-                drawEdgePair(o, x1 - d, topY, z0 + d, x1 - d, bottomY, z0 + d, glowCol, lineCol);
-                drawEdgePair(o, x1 - d, topY, z1 - d, x1 - d, bottomY, z1 - d, glowCol, lineCol);
-                drawEdgePair(o, x0 + d, topY, z1 - d, x0 + d, bottomY, z1 - d, glowCol, lineCol);
+            // Optional subtle bottom ring at bedrock
+            if (toBedrock.get() && topY > bedrockY) {
+                drawRoundedRing(o, x0, z0, x1, z1, bedrockY, r, botLineCol, botGlowCol);
             }
 
             if (showTracers.get()) {
-                o.tracer("Center", cx, topY, cz, Theme.alpha(lineCol, 0.55f), 1);
+                o.tracer("Center", cx, topY, cz, Theme.alpha(baseCol, 0.50f), 1);
             }
             if (showLabels.get()) {
-                o.label("SUS " + score, cx, topY + 1.5, cz, lineCol, 1.0f);
+                drawPillLabel(o, ctx, "SUS " + score, cx, topY + 1.4, cz, baseCol);
             }
         }
     }
