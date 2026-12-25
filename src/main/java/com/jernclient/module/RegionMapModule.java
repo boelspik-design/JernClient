@@ -4,15 +4,17 @@ import com.jernclient.core.Category;
 import com.jernclient.gui.Gfx;
 import com.jernclient.gui.Theme;
 import com.jernclient.hud.HudModule;
+import com.jernclient.setting.BoolSetting;
 import com.jernclient.setting.NumberSetting;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 
 import java.util.Locale;
 
-/** Exact DonutSMP Goliath region map with directional indicator, coordinates, and legend. */
+/** Exact DonutSMP Goliath region map with cell numbers, sharp directional arrow, coordinates, and rounded legend. */
 public final class RegionMapModule extends HudModule {
     private final NumberSetting cellPx = add(new NumberSetting("Cell Size", 4, 2, 7, 1));
+    private final BoolSetting showNumbers = add(new BoolSetting("Show Numbers", true));
 
     private static final int GRID = 36;
     private static final double CELL_SIZE = 12500.0;
@@ -101,8 +103,8 @@ public final class RegionMapModule extends HudModule {
     };
 
     public RegionMapModule() {
-        super("Region Map", "DonutSMP goliath map with directional indicator.",
-              Category.BASE_FINDING, false, "Bottom Left", 4, 200);
+        super("Region Map", "DonutSMP goliath map with cell numbers and directional indicator.",
+              Category.BASE_FINDING, false, "Bottom Left", 6, 200);
     }
 
     private int mapSize() {
@@ -111,12 +113,12 @@ public final class RegionMapModule extends HudModule {
 
     @Override
     protected int hudWidth(MinecraftClient mc) {
-        return mapSize() + 8;
+        return mapSize() + 12;
     }
 
     @Override
     protected int hudHeight(MinecraftClient mc) {
-        return mapSize() + 8 + 26 + (LEGEND_ORDER.length * 10) + 6;
+        return mapSize() + 12 + 28 + (LEGEND_ORDER.length * 11) + 6;
     }
 
     @Override
@@ -125,12 +127,12 @@ public final class RegionMapModule extends HudModule {
         int h = hudHeight(mc);
         int cs = cellPx.intValue();
         int ms = mapSize();
-        int mx0 = x + 4;
-        int my0 = y + 4;
+        int mx0 = x + 6;
+        int my0 = y + 6;
 
-        // Card background
-        Gfx.rect(ctx, x, y, w, h, 0xE614181E);
-        Gfx.border(ctx, x, y, w, h, Theme.BORDER);
+        // Soft rounded dark card background
+        Gfx.roundRect(ctx, x, y, w, h, 8, 0xE810141A);
+        Gfx.roundRect(ctx, x - 1, y - 1, w + 2, h + 2, 9, Theme.alpha(Theme.BORDER, 0.35f));
 
         double px = mc.player != null ? mc.player.getX() : 0;
         double pz = mc.player != null ? mc.player.getZ() : 0;
@@ -140,8 +142,12 @@ public final class RegionMapModule extends HudModule {
         int pRow = (int) Math.floor((pz + MAP_OFFSET) / CELL_SIZE);
 
         String activeRegionLabel = "Unknown";
+        boolean drawNums = showNumbers.get() && cs >= 3;
 
-        // Draw every exact goliath rectangle
+        // Subtle rounded outer frame behind map
+        Gfx.roundRect(ctx, mx0 - 1, my0 - 1, ms + 2, ms + 2, 4, 0xFF0A0D12);
+
+        // Draw every exact goliath rectangle with subtle dividers & centered numbers
         for (int region = 0; region < GOLIATHS.length; region++) {
             int color = REGION_COLORS[region];
             int num = 1;
@@ -152,64 +158,97 @@ public final class RegionMapModule extends HudModule {
                 int rh = rect[3] * cs;
 
                 Gfx.rect(ctx, rx, ry, rw, rh, color);
-                Gfx.border(ctx, rx, ry, rw, rh, 0x38000000);
+                // Thinner, softer grid borders matching the second screenshot
+                Gfx.border(ctx, rx, ry, rw, rh, 0x26000000);
 
                 boolean inside = pCol >= rect[0] && pCol < rect[0] + rect[2]
                               && pRow >= rect[1] && pRow < rect[1] + rect[3];
                 if (inside) {
-                    Gfx.border(ctx, rx, ry, rw, rh, 0xFFFFFFFF);
+                    Gfx.border(ctx, rx, ry, rw, rh, 0xE6FFFFFF);
                     activeRegionLabel = num + " \u00B7 " + REGIONS[region];
+                }
+
+                if (drawNums && rw >= 6 && rh >= 6) {
+                    drawScaledCellNumber(ctx, String.valueOf(num), rx, ry, rw, rh, inside);
                 }
                 num++;
             }
         }
 
-        // Red directional indicator arrow
+        // Clean red directional triangle arrow
         if (mc.player != null) {
             double fx = (px + MAP_OFFSET) / (GRID * CELL_SIZE);
             double fz = (pz + MAP_OFFSET) / (GRID * CELL_SIZE);
-            int ppx = mx0 + (int) Math.round(Math.max(0.0, Math.min(1.0, fx)) * (ms - 1));
-            int ppy = my0 + (int) Math.round(Math.max(0.0, Math.min(1.0, fz)) * (ms - 1));
+            double ppx = mx0 + Math.max(0.0, Math.min(1.0, fx)) * (ms - 1);
+            double ppy = my0 + Math.max(0.0, Math.min(1.0, fz)) * (ms - 1);
             drawDirectionalArrow(ctx, ppx, ppy, yaw);
         }
 
-        Gfx.border(ctx, mx0, my0, ms, ms, Theme.BORDER);
+        Gfx.border(ctx, mx0, my0, ms, ms, 0x44FFFFFF);
 
         // Coordinate & Region readout
-        int textY = my0 + ms + 6;
-        Gfx.text(ctx, "Coordinate", x + 6, textY, Theme.MUTED);
+        int textY = my0 + ms + 7;
+        Gfx.text(ctx, "Coordinate", x + 8, textY, Theme.alpha(0xFFB8C7D9, 0.70f));
         Gfx.textRight(ctx, String.format(Locale.ROOT, "%d, %d", (int) Math.floor(px), (int) Math.floor(pz)),
-                x + w - 6, textY, Theme.WHITE);
+                x + w - 8, textY, Theme.WHITE);
 
-        textY += 11;
-        Gfx.text(ctx, "Region", x + 6, textY, Theme.MUTED);
-        Gfx.textRight(ctx, activeRegionLabel, x + w - 6, textY, Theme.WHITE);
+        textY += 12;
+        Gfx.text(ctx, "Region", x + 8, textY, Theme.alpha(0xFFB8C7D9, 0.70f));
+        Gfx.textRight(ctx, activeRegionLabel, x + w - 8, textY, Theme.WHITE);
 
-        // Legend
-        textY += 14;
+        // Legend with rounded color swatches
+        textY += 15;
         for (int region : LEGEND_ORDER) {
-            Gfx.rect(ctx, x + 6, textY + 1, 6, 6, REGION_COLORS[region]);
-            Gfx.text(ctx, REGIONS[region], x + 16, textY, Theme.WHITE);
-            textY += 10;
+            Gfx.roundRect(ctx, x + 8, textY + 1, 7, 7, 2, REGION_COLORS[region]);
+            Gfx.text(ctx, REGIONS[region], x + 19, textY, Theme.alpha(0xFFFFFFFF, 0.92f));
+            textY += 11;
         }
     }
 
-    private void drawDirectionalArrow(DrawContext ctx, int cx, int cy, float yaw) {
+    /** Renders the region number centered inside a cell, scaled down cleanly to fit tiny rectangles. */
+    private void drawScaledCellNumber(DrawContext ctx, String text, int rx, int ry, int rw, int rh, boolean highlight) {
+        int rawW = Math.max(1, Gfx.width(text));
+        int rawH = 8;
+
+        float scaleX = (rw - 1.5f) / (float) rawW;
+        float scaleY = (rh - 1.5f) / (float) rawH;
+        float scale = Math.min(scaleX, scaleY);
+        // Keep large cells slightly bolder/bigger like 29, 38, 45, 48 in the screenshot
+        scale = Math.min(0.95f, Math.max(0.32f, scale));
+
+        float cx = rx + rw * 0.5f;
+        float cy = ry + rh * 0.5f;
+        int col = highlight ? 0xFFFFFFFF : 0xCCFFFFFF;
+
+        ctx.getMatrices().push();
+        ctx.getMatrices().translate(cx, cy, 0);
+        ctx.getMatrices().scale(scale, scale, 1.0f);
+        Gfx.text(ctx, text, -rawW / 2, -rawH / 2 + 1, col);
+        ctx.getMatrices().pop();
+    }
+
+    /** Draws a crisp red directional triangle arrow with a thin dark outline. */
+    private void drawDirectionalArrow(DrawContext ctx, double cx, double cy, float yaw) {
         double angle = Math.toRadians(yaw + 90f);
         double dx = Math.cos(angle);
         double dz = Math.sin(angle);
 
-        int tipX = cx + (int) Math.round(dx * 4.5);
-        int tipY = cy + (int) Math.round(dz * 4.5);
-        int leftX = cx + (int) Math.round(-dz * 2.5 - dx * 2.5);
-        int leftY = cy + (int) Math.round(dx * 2.5 - dz * 2.5);
-        int rightX = cx + (int) Math.round(dz * 2.5 - dx * 2.5);
-        int rightY = cy + (int) Math.round(-dx * 2.5 - dz * 2.5);
+        double tipX = cx + dx * 5.0;
+        double tipY = cy + dz * 5.0;
+        double leftX = cx + (-dz * 3.0 - dx * 2.8);
+        double leftY = cy + (dx * 3.0 - dz * 2.8);
+        double rightX = cx + (dz * 3.0 - dx * 2.8);
+        double rightY = cy + (-dx * 3.0 - dz * 2.8);
 
-        Gfx.rect(ctx, cx - 2, cy - 2, 5, 5, 0xFF1A0000);
-        Gfx.rect(ctx, cx - 1, cy - 1, 3, 3, 0xFFE53935);
-        Gfx.rect(ctx, leftX - 1, leftY - 1, 2, 2, 0xFFE53935);
-        Gfx.rect(ctx, rightX - 1, rightY - 1, 2, 2, 0xFFE53935);
-        Gfx.rect(ctx, tipX - 1, tipY - 1, 3, 3, 0xFFFF1744);
+        // Dark outer outline for contrast
+        Gfx.smoothLine(ctx, tipX, tipY, leftX, leftY, 0xCC000000, 2.2f);
+        Gfx.smoothLine(ctx, tipX, tipY, rightX, rightY, 0xCC000000, 2.2f);
+        Gfx.smoothLine(ctx, leftX, leftY, rightX, rightY, 0xCC000000, 2.2f);
+
+        // Crisp red arrow body
+        Gfx.smoothLine(ctx, tipX, tipY, leftX, leftY, 0xFFFF2A2A, 1.2f);
+        Gfx.smoothLine(ctx, tipX, tipY, rightX, rightY, 0xFFFF2A2A, 1.2f);
+        Gfx.smoothLine(ctx, leftX, leftY, rightX, rightY, 0xFFE51E1E, 1.2f);
+        Gfx.smoothLine(ctx, cx, cy, tipX, tipY, 0xFFFF5252, 1.4f);
     }
 }
