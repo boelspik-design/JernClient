@@ -8,368 +8,893 @@ import com.jernclient.hud.HudModule;
 import com.jernclient.render.Gate;
 import com.jernclient.render.HudOverlay;
 import com.jernclient.setting.BoolSetting;
+import com.jernclient.setting.ColorSetting;
 import com.jernclient.setting.ModeSetting;
 import com.jernclient.setting.NumberSetting;
 import net.minecraft.block.Block;
 import net.minecraft.block.Blocks;
+import net.minecraft.block.entity.BedBlockEntity;
 import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.block.entity.ShulkerBoxBlockEntity;
+import net.minecraft.block.entity.SignBlockEntity;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.render.Camera;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.Heightmap;
 import net.minecraft.world.World;
+import net.minecraft.world.chunk.ChunkSection;
 import net.minecraft.world.chunk.WorldChunk;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 
-/** High-FPS, standalone Cave Analyzer with multi-hotspot ranking, camera-locked beacons, and bubbly HUD card. */
+/** Surface-to-bedrock cave analyzer focused on base-sign detection, 3D cavity highlights, live colors, and tracers. */
 public final class CaveAnalyzerModule extends HudModule implements HudOverlay {
-    private static final double NEAR = 0.15;
+    private static final double NEAR = 0.25;
+    private static final int MAX_LABELS_CACHE = 40;
 
-    // Scanning & bounds
-    private final ModeSetting preset = add(new ModeSetting("Scan speed", "Balanced", "Fast", "Balanced", "Deep"));
-    private final NumberSetting radius = add(new NumberSetting("Range (chunks)", 5, 2, 10, 1));
-    private final NumberSetting minAirRatio = add(new NumberSetting("Min open %", 30, 10, 75, 5));
-    private final NumberSetting minY = add(new NumberSetting("Min Y", -58, -64, 32, 2));
-    private final NumberSetting maxY = add(new NumberSetting("Max Y", 48, -16, 120, 4));
-    private final NumberSetting maxMarkers = add(new NumberSetting("Max hotspots", 6, 1, 12, 1));
+    // Scan settings
+    private final ModeSetting scanMode = add(new ModeSetting("Scan mode", "Balanced", "Fast", "Balanced", "Deep"));
+    private final NumberSetting radius = add(new NumberSetting("Range (chunks)", 6, 2, 12, 1));
+    private final BoolSetting fullY = add(new BoolSetting("Surf to Bedrock", true));
+    private final NumberSetting minY = add(new NumberSetting("Min Y", -64, -64, 64, 4));
+    private final NumberSetting maxY = add(new NumberSetting("Max Y", 64, -32, 320, 8));
+    private final NumberSetting surfaceTrim = add(new NumberSetting("Surface trim", 0, 0, 16, 1));
+    private final NumberSetting rescanSec = add(new NumberSetting("Rescan (s)", 20, 5, 90, 5));
 
-    // Feature toggles
-    private final BoolSetting trackOres = add(new BoolSetting("Track ores", true));
-    private final BoolSetting trackStructures = add(new BoolSetting("Track structures", true));
-    private final BoolSetting trackBiomes = add(new BoolSetting("Track geodes/biomes", true));
-    private final BoolSetting trackLava = add(new BoolSetting("Track lava", true));
+    // Base & cave filters
+    private final NumberSetting minBasePct = add(new NumberSetting("Min base %", 20, 5, 90, 5));
+    private final BoolSetting ignoreNatural = add(new BoolSetting("Ignore natural", true));
+    private final BoolSetting highlightCaves = add(new BoolSetting("Highlight caves", true));
+    private final NumberSetting minCavePct = add(new NumberSetting("Min cave %", 26, 8, 75, 2));
+    private final BoolSetting trackLighting = add(new BoolSetting("Track lighting", true));
+    private final BoolSetting trackRedstone = add(new BoolSetting("Track redstone", true));
+    private final BoolSetting trackFarms = add(new BoolSetting("Track farms", true));
+    private final BoolSetting trackBuilds = add(new BoolSetting("Track builds", true));
 
-    // Visuals
+    // Highlight & tracer styling
+    private final ModeSetting highlightMode = add(new ModeSetting("Highlight", "Box + Corners", "Box + Corners", "Wireframe", "Grid Box", "Brackets", "Off"));
+    private final NumberSetting lineWidth = add(new NumberSetting("Line width", 1.25, 0.5, 3.0, 0.25));
+    private final NumberSetting boxAlpha = add(new NumberSetting("Box opacity", 0.78, 0.15, 1.0, 0.05));
+    private final NumberSetting maxShown = add(new NumberSetting("Max shown", 12, 1, 32, 1));
+    private final ModeSetting tracerMode = add(new ModeSetting("Tracers", "Base Signs", "Base Signs", "Top Target", "All Shown", "Off"));
+    private final ModeSetting tracerOrigin = add(new ModeSetting("Tracer origin", "Bottom", "Crosshair", "Bottom", "Top"));
+    private final NumberSetting maxTracers = add(new NumberSetting("Max tracers", 6, 1, 20, 1));
+    private final NumberSetting tracerWidth = add(new NumberSetting("Tracer width", 1.1, 0.5, 2.5, 0.1));
+    private final NumberSetting tracerAlpha = add(new NumberSetting("Tracer alpha", 0.55, 0.1, 1.0, 0.05));
+    private final BoolSetting showLabels = add(new BoolSetting("3D labels", true));
+    private final BoolSetting verticalGuide = add(new BoolSetting("Vertical line", true));
+
+    // Changeable category colors (applied live without rescanning)
+    private final ColorSetting baseColor = add(new ColorSetting("Base Color", 0xFFFF3B5C));
+    private final ColorSetting stashColor = add(new ColorSetting("Stash Color", 0xFFFFB703));
+    private final ColorSetting farmColor = add(new ColorSetting("Farm / RS Color", 0xFFA855F7));
+    private final ColorSetting exploredColor = add(new ColorSetting("Explored Color", 0xFFFACC15));
+    private final ColorSetting caveColor = add(new ColorSetting("Cave Color", 0xFF2DD4BF));
+    private final ColorSetting naturalColor = add(new ColorSetting("Natural Color", 0xFF64748B));
+
+    // HUD settings
     private final BoolSetting showHud = add(new BoolSetting("Show in HUD", true));
-    private final BoolSetting showMarkers = add(new BoolSetting("3D markers", true));
-    private final BoolSetting showBeacon = add(new BoolSetting("Best beacon pillar", true));
-    private final BoolSetting showTracer = add(new BoolSetting("Tracer to best", false));
-    private final NumberSetting markerSize = add(new NumberSetting("Marker size", 6, 3, 10, 1));
+    private final NumberSetting hudRows = add(new NumberSetting("HUD rows", 5, 1, 8, 1));
 
-    private record CaveSpot(
+    private enum Kind {
+        BASE(5),
+        STASH(4),
+        FARM(3),
+        EXPLORED(2),
+        NATURAL(1),
+        CAVERN(0);
+
+        final int priority;
+        Kind(int priority) { this.priority = priority; }
+
+        boolean isBaseSign() {
+            return this == BASE || this == STASH || this == FARM || this == EXPLORED;
+        }
+    }
+
+    private record ChunkScan(
             int cx, int cz,
-            double wx, double wy, double wz,
-            int score, int openPct,
-            String type, int color,
-            int diamonds, int gold, int emeralds, int spawners, int trials, int lava,
+            long scannedAtMs,
+            int openPct,
+            int cavMinX, int cavMinY, int cavMinZ, int cavMaxX, int cavMaxY, int cavMaxZ,
+            boolean hasCavern,
+            boolean hasSignBox,
+            int signMinX, int signMinY, int signMinZ, int signMaxX, int signMaxY, int signMaxZ,
+            int coreX, int coreY, int coreZ,
+            int shulkers, int enderChests, int beacons, int underBeds, int surfBeds,
+            int portals, int tier1Blocks, int workstations,
+            int chests, int barrels, int hoppers, int furnaces,
+            int redstone, int farms, int lights, int utilityBlocks, int buildBlocks, int signs,
+            int spawners, int trialSpawners, int sculk,
+            int natMineshaft, int natDungeon, int natTrial, int natGeode, int natStronghold,
+            boolean isSurfaceColumn
+    ) {}
+
+    private record Target(
+            int cx, int cz,
+            Kind kind,
+            String tag,
+            int confidence,
+            int score,
+            int openPct,
+            int coreX, int coreY, int coreZ,
+            double bx0, double by0, double bz0,
+            double bx1, double by1, double bz1,
+            double centerX, double centerY, double centerZ,
+            boolean hasCavern,
+            double cx0, double cy0, double cz0,
+            double cx1, double cy1, double cz1,
             String detail
     ) {}
 
-    // Rolling scan state (client thread only)
-    private int tickCounter = 0;
-    private int scanCursor = 0;
-    private int lastRadius = -1;
-    private World lastWorld = null;
-    private long passAir = 0;
-    private long passTotal = 0;
-    private int passDiamonds = 0;
-    private int passGold = 0;
-    private int passEmeralds = 0;
-    private int passSpawners = 0;
-    private int passTrials = 0;
-    private int passLava = 0;
-    private final List<CaveSpot> passCandidates = new ArrayList<>(64);
-    private final BlockPos.Mutable mutablePos = new BlockPos.Mutable();
+    private record HudSnapshot(
+            Target[] rows,
+            int baseCount,
+            int signCount,
+            int caveCount,
+            int scannedChunks,
+            int totalChunks,
+            int avgOpenPct,
+            int hudW,
+            int hudH
+    ) {}
 
-    // Immutable published snapshots for HUD & overlay rendering
-    private volatile CaveSpot[] hotspots = new CaveSpot[0];
-    private volatile int openPercent = 0;
-    private volatile float scanProgress = 0.0f;
-    private volatile int totalDiamonds = 0;
-    private volatile int totalGold = 0;
-    private volatile int totalEmeralds = 0;
-    private volatile int totalSpawners = 0;
-    private volatile int totalLava = 0;
-    private volatile int cachedHudW = 176;
-    private volatile int cachedHudH = 92;
+    // Client-thread scan cache
+    private final Map<Long, ChunkScan> cache = new HashMap<>();
+    private final List<long[]> sweepQueue = new ArrayList<>();
+    private int sweepCursor = 0;
+    private int lastCenterX = Integer.MIN_VALUE;
+    private int lastCenterZ = Integer.MIN_VALUE;
+    private int lastScanConfigHash = 0;
+    private int lastFilterConfigHash = 0;
+    private World lastWorld = null;
+    private long lastPublishMs = 0;
+    private boolean dirtyPublish = false;
+
+    // Reusable label overlap buffer (no per-frame allocation)
+    private final int[] labelBoxX0 = new int[MAX_LABELS_CACHE];
+    private final int[] labelBoxY0 = new int[MAX_LABELS_CACHE];
+    private final int[] labelBoxX1 = new int[MAX_LABELS_CACHE];
+    private final int[] labelBoxY1 = new int[MAX_LABELS_CACHE];
+
+    // Reusable Liang-Barsky clipped coordinates
+    private double clipX0, clipY0, clipX1, clipY1;
+
+    // Published immutable snapshots for renderOverlay / drawHud
+    private volatile Target[] activeTargets = new Target[0];
+    private volatile HudSnapshot hudSnap = new HudSnapshot(new Target[0], 0, 0, 0, 0, 0, 0, 174, 62);
     private volatile boolean gateOk = false;
 
     public CaveAnalyzerModule() {
         super("Cave Analyzer",
-              "Ranks nearby caves, classifies structures/biomes/ores, and draws sleek camera-locked markers.",
+              "Surface-to-bedrock cave and base-sign analyzer with 3D highlights, changeable colors, and tracers.",
               Category.BASE_FINDING, false, "Top Left", 8, 96);
     }
 
-    private int chunksPerCycle() {
-        if (preset.is("Fast")) return 2;
-        if (preset.is("Deep")) return 5;
-        return 3;
+    private int colorOf(Kind kind) {
+        return switch (kind) {
+            case BASE -> 0xFF000000 | (baseColor.rgb() & 0xFFFFFF);
+            case STASH -> 0xFF000000 | (stashColor.rgb() & 0xFFFFFF);
+            case FARM -> 0xFF000000 | (farmColor.rgb() & 0xFFFFFF);
+            case EXPLORED -> 0xFF000000 | (exploredColor.rgb() & 0xFFFFFF);
+            case NATURAL -> 0xFF000000 | (naturalColor.rgb() & 0xFFFFFF);
+            case CAVERN -> 0xFF000000 | (caveColor.rgb() & 0xFFFFFF);
+        };
     }
 
-    private int tickInterval() {
-        if (preset.is("Fast")) return 6;
-        if (preset.is("Deep")) return 3;
-        return 4;
+    private static long chunkKey(int cx, int cz) {
+        return (((long) cx) << 32) | (cz & 0xFFFFFFFFL);
     }
 
-    private void resetPass() {
-        scanCursor = 0;
-        passAir = 0;
-        passTotal = 0;
-        passDiamonds = 0;
-        passGold = 0;
-        passEmeralds = 0;
-        passSpawners = 0;
-        passTrials = 0;
-        passLava = 0;
-        passCandidates.clear();
+    private int scanConfigHash() {
+        int h = scanMode.get().hashCode();
+        h = 31 * h + radius.intValue();
+        h = 31 * h + (fullY.get() ? 1 : 0);
+        h = 31 * h + minY.intValue();
+        h = 31 * h + maxY.intValue();
+        h = 31 * h + surfaceTrim.intValue();
+        h = 31 * h + (trackLighting.get() ? 1 : 0);
+        h = 31 * h + (trackRedstone.get() ? 1 : 0);
+        h = 31 * h + (trackFarms.get() ? 1 : 0);
+        h = 31 * h + (trackBuilds.get() ? 1 : 0);
+        return h;
+    }
+
+    private int filterConfigHash() {
+        int h = minBasePct.intValue();
+        h = 31 * h + (ignoreNatural.get() ? 1 : 0);
+        h = 31 * h + (highlightCaves.get() ? 1 : 0);
+        h = 31 * h + minCavePct.intValue();
+        h = 31 * h + maxShown.intValue();
+        h = 31 * h + hudRows.intValue();
+        return h;
+    }
+
+    private long tickBudgetNs() {
+        if (scanMode.is("Fast")) return 1_000_000L;
+        if (scanMode.is("Deep")) return 3_500_000L;
+        return 2_000_000L;
     }
 
     @Override
     protected void onDisable() {
-        resetPass();
-        hotspots = new CaveSpot[0];
-        scanProgress = 0f;
+        cache.clear();
+        sweepQueue.clear();
+        sweepCursor = 0;
+        activeTargets = new Target[0];
+        hudSnap = new HudSnapshot(new Target[0], 0, 0, 0, 0, 0, 0, 174, 62);
+        lastWorld = null;
+        lastCenterX = Integer.MIN_VALUE;
+        lastCenterZ = Integer.MIN_VALUE;
     }
 
     @Override
     public void onTick(MinecraftClient mc) {
         gateOk = Gate.ok(mc);
         if (!gateOk || mc.player == null || mc.world == null) {
-            hotspots = new CaveSpot[0];
-            resetPass();
-            lastWorld = null;
+            if (activeTargets.length > 0) onDisable();
             return;
         }
 
         if (mc.world != lastWorld) {
+            cache.clear();
+            sweepQueue.clear();
+            sweepCursor = 0;
             lastWorld = mc.world;
-            hotspots = new CaveSpot[0];
-            resetPass();
+            lastCenterX = Integer.MIN_VALUE;
+            lastCenterZ = Integer.MIN_VALUE;
+            dirtyPublish = true;
         }
 
-        int r = radius.intValue();
-        if (r != lastRadius) {
-            lastRadius = r;
-            resetPass();
+        int scHash = scanConfigHash();
+        if (scHash != lastScanConfigHash) {
+            lastScanConfigHash = scHash;
+            cache.clear();
+            sweepQueue.clear();
+            sweepCursor = 0;
+            lastCenterX = Integer.MIN_VALUE;
+            lastCenterZ = Integer.MIN_VALUE;
+            dirtyPublish = true;
         }
 
-        tickCounter++;
-        if (tickCounter < tickInterval()) return;
-        tickCounter = 0;
+        int fcHash = filterConfigHash();
+        if (fcHash != lastFilterConfigHash) {
+            lastFilterConfigHash = fcHash;
+            dirtyPublish = true;
+        }
 
         ChunkPos pc = mc.player.getChunkPos();
-        int side = r * 2 + 1;
-        int total = side * side;
-        int yLo = minY.intValue();
-        int yHi = Math.max(yLo + 8, maxY.intValue());
-        int batch = chunksPerCycle();
+        int r = radius.intValue();
+        if (pc.x != lastCenterX || pc.z != lastCenterZ || sweepQueue.isEmpty()) {
+            lastCenterX = pc.x;
+            lastCenterZ = pc.z;
+            rebuildSweepQueue(pc.x, pc.z, r);
+            evictOutOfRange(pc.x, pc.z, r + 2);
+            dirtyPublish = true;
+        }
 
-        for (int s = 0; s < batch; s++) {
-            int idx = scanCursor % total;
-            scanCursor++;
+        long nowMs = System.currentTimeMillis();
+        long staleMs = rescanSec.intValue() * 1000L;
+        long deadline = System.nanoTime() + tickBudgetNs();
+        int checked = 0;
+        int queueSize = sweepQueue.size();
 
-            int dx = (idx % side) - r;
-            int dz = (idx / side) - r;
-            int cx = pc.x + dx;
-            int cz = pc.z + dz;
+        // Nearest-first chunk scanning under a hard frame-time budget
+        while (checked < queueSize && System.nanoTime() < deadline) {
+            if (sweepCursor >= queueSize) sweepCursor = 0;
+            long[] entry = sweepQueue.get(sweepCursor++);
+            int cx = (int) entry[0];
+            int cz = (int) entry[1];
+            checked++;
 
-            if (mc.world.isChunkLoaded(cx, cz)) {
-                analyzeChunk(mc.world.getChunk(cx, cz), yLo, yHi);
+            if (!mc.world.isChunkLoaded(cx, cz)) continue;
+            long key = chunkKey(cx, cz);
+            ChunkScan prev = cache.get(key);
+            if (prev != null && (nowMs - prev.scannedAtMs) < staleMs) continue;
+
+            WorldChunk chunk = mc.world.getChunk(cx, cz);
+            ChunkScan scanned = scanChunk(chunk, nowMs);
+            cache.put(key, scanned);
+            dirtyPublish = true;
+        }
+
+        if (dirtyPublish && (nowMs - lastPublishMs) >= 120L) {
+            rebuildPublished(mc);
+            dirtyPublish = false;
+            lastPublishMs = nowMs;
+        }
+    }
+
+    private void rebuildSweepQueue(int centerX, int centerZ, int r) {
+        sweepQueue.clear();
+        for (int dz = -r; dz <= r; dz++) {
+            for (int dx = -r; dx <= r; dx++) {
+                sweepQueue.add(new long[]{ centerX + dx, centerZ + dz, (long) dx * dx + (long) dz * dz });
             }
+        }
+        sweepQueue.sort(Comparator.comparingLong(a -> a[2]));
+        sweepCursor = 0;
+    }
 
-            scanProgress = Math.min(1.0f, scanCursor / (float) total);
-
-            if (scanCursor >= total) {
-                finalizeSweep(mc);
-                resetPass();
-                break;
+    private void evictOutOfRange(int centerX, int centerZ, int maxR) {
+        Iterator> it = cache.entrySet().iterator();
+        while (it.hasNext()) {
+            ChunkScan cs = it.next().getValue();
+            if (Math.abs(cs.cx - centerX) > maxR || Math.abs(cs.cz - centerZ) > maxR) {
+                it.remove();
             }
         }
     }
 
-    private void analyzeChunk(WorldChunk chunk, int yLo, int yHi) {
+    private ChunkScan scanChunk(WorldChunk chunk, long nowMs) {
+        int chunkX = chunk.getPos().x;
+        int chunkZ = chunk.getPos().z;
         int startX = chunk.getPos().getStartX();
         int startZ = chunk.getPos().getStartZ();
+        int worldBottom = chunk.getBottomY();
+        int worldTopExcl = worldBottom + chunk.getHeight();
+        int bottomSec = chunk.getBottomSectionCoord();
+        ChunkSection[] sections = chunk.getSectionArray();
 
-        int air = 0, total = 0, score = 0;
-        int cDiamonds = 0, cGold = 0, cEmeralds = 0;
-        int cSpawners = 0, cTrials = 0, cChests = 0, cSculk = 0;
-        int cLava = 0, cMineshaft = 0, cAmethyst = 0, cLush = 0, cDripstone = 0;
+        boolean useFullY = fullY.get();
+        int trim = surfaceTrim.intValue();
+        int userLo = Math.max(worldBottom, minY.intValue());
+        int userHi = Math.min(worldTopExcl - 1, Math.max(userLo + 1, maxY.intValue()));
 
-        long airYSum = 0;
-        long featYSum = 0;
-        int featCount = 0;
+        // Sample ground surface Y across all 256 columns (ignores leaf canopies)
+        int[] colSurf = new int[256];
+        int chunkMaxSurf = worldBottom;
+        for (int z = 0; z < 16; z++) {
+            int rowOff = z << 4;
+            for (int x = 0; x < 16; x++) {
+                int sy = chunk.sampleHeightmap(Heightmap.Type.MOTION_BLOCKING_NO_LEAVES, x, z);
+                if (sy < worldBottom) sy = worldBottom;
+                else if (sy >= worldTopExcl) sy = worldTopExcl - 1;
+                colSurf[rowOff | x] = sy;
+                if (sy > chunkMaxSurf) chunkMaxSurf = sy;
+            }
+        }
 
-        boolean doOres = trackOres.get();
-        boolean doStructs = trackStructures.get();
-        boolean doBiomes = trackBiomes.get();
-        boolean doLava = trackLava.get();
+        int yLo = useFullY ? worldBottom : userLo;
+        int yHi = useFullY ? Math.max(worldBottom, chunkMaxSurf - trim) : userHi;
 
-        // Pass 1: exact BlockEntity scan (instant, catches 100% of spawners, trial spawners, chests, sculk)
-        if (doStructs) {
-            for (BlockEntity be : chunk.getBlockEntities().values()) {
-                BlockPos bp = be.getPos();
-                int by = bp.getY();
-                if (by < yLo || by > yHi) continue;
+        // Player base sign counters
+        int shulkers = 0, enderChests = 0, beacons = 0, underBeds = 0, surfBeds = 0;
+        int portals = 0, tier1Blocks = 0, workstations = 0;
+        int chests = 0, barrels = 0, hoppers = 0, furnaces = 0;
+        int redstone = 0, farms = 0, lights = 0, utilityBlocks = 0, buildBlocks = 0, signs = 0;
 
-                Block b = chunk.getBlockState(bp).getBlock();
-                if (b == Blocks.SPAWNER) {
-                    cSpawners++;
-                    passSpawners++;
-                    score += 80;
-                    featYSum += by;
-                    featCount++;
-                } else if (b == Blocks.TRIAL_SPAWNER) {
-                    cTrials++;
-                    passTrials++;
-                    passSpawners++;
-                    score += 95;
-                    featYSum += by;
-                    featCount++;
-                } else if (b == Blocks.SCULK_SHRIEKER || b == Blocks.SCULK_CATALYST) {
-                    cSculk++;
-                    score += 55;
-                    featYSum += by;
-                    featCount++;
-                } else if (b == Blocks.CHEST) {
-                    cChests++;
-                    score += 18;
-                    featYSum += by;
-                    featCount++;
+        // Natural signature counters
+        int spawners = 0, trialSpawners = 0, sculk = 0;
+        int natMineshaft = 0, natDungeon = 0, natTrial = 0, natGeode = 0, natStronghold = 0;
+
+        // Tight sign-cluster bounding box + highest-priority anchor coordinate
+        int sMinX = Integer.MAX_VALUE, sMinY = Integer.MAX_VALUE, sMinZ = Integer.MAX_VALUE;
+        int sMaxX = Integer.MIN_VALUE, sMaxY = Integer.MIN_VALUE, sMaxZ = Integer.MIN_VALUE;
+        boolean hasSignBox = false;
+        int bestCoreWeight = -1;
+        int coreX = startX + 8, coreY = (yLo + yHi) / 2, coreZ = startZ + 8;
+
+        boolean doLight = trackLighting.get();
+        boolean doRs = trackRedstone.get();
+        boolean doFarm = trackFarms.get();
+        boolean doBuild = trackBuilds.get();
+
+        // Pass 1: exact BlockEntity sweep (catches 100% of storage, shulkers, beds, beacons, hoppers, spawners)
+        for (BlockEntity be : chunk.getBlockEntities().values()) {
+            BlockPos bp = be.getPos();
+            int bx = bp.getX(), by = bp.getY(), bz = bp.getZ();
+            int cSurf = colSurf[((bz & 15) << 4) | (bx & 15)];
+
+            if (!useFullY && (by < yLo || by > yHi)) continue;
+            if (useFullY && trim > 0 && by > cSurf - trim) continue;
+
+            Block b = chunk.getBlockState(bp).getBlock();
+            int weight = 0;
+            boolean isPlayerSign = false;
+
+            if (be instanceof ShulkerBoxBlockEntity) {
+                shulkers++;
+                weight = 120;
+                isPlayerSign = true;
+            } else if (b == Blocks.ENDER_CHEST) {
+                enderChests++;
+                weight = 110;
+                isPlayerSign = true;
+            } else if (b == Blocks.BEACON) {
+                beacons++;
+                weight = 130;
+                isPlayerSign = true;
+            } else if (be instanceof BedBlockEntity) {
+                if (by < cSurf - 3) {
+                    underBeds++;
+                    weight = 92;
+                } else {
+                    surfBeds++;
+                    weight = 22;
+                }
+                isPlayerSign = true;
+            } else if (b == Blocks.ENCHANTING_TABLE || b == Blocks.BREWING_STAND) {
+                tier1Blocks++;
+                weight = 80;
+                isPlayerSign = true;
+            } else if (b == Blocks.CRAFTER) {
+                redstone++;
+                weight = 88;
+                isPlayerSign = true;
+            } else if (b == Blocks.HOPPER) {
+                hoppers++;
+                weight = 52;
+                isPlayerSign = true;
+            } else if (b == Blocks.CHEST || b == Blocks.TRAPPED_CHEST) {
+                chests++;
+                weight = 32;
+                isPlayerSign = true;
+            } else if (b == Blocks.BARREL) {
+                barrels++;
+                weight = 32;
+                isPlayerSign = true;
+            } else if (b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE || b == Blocks.SMOKER) {
+                furnaces++;
+                weight = 36;
+                isPlayerSign = true;
+            } else if (b == Blocks.DISPENSER || b == Blocks.DROPPER) {
+                redstone++;
+                weight = 38;
+                isPlayerSign = true;
+            } else if (b == Blocks.LECTERN) {
+                workstations++;
+                weight = 42;
+                isPlayerSign = true;
+            } else if (be instanceof SignBlockEntity) {
+                signs++;
+                weight = 26;
+                isPlayerSign = true;
+            } else if (b == Blocks.SPAWNER) {
+                spawners++;
+            } else if (b == Blocks.TRIAL_SPAWNER) {
+                trialSpawners++;
+            } else if (b == Blocks.SCULK_SHRIEKER || b == Blocks.SCULK_CATALYST) {
+                sculk++;
+            }
+
+            if (isPlayerSign) {
+                hasSignBox = true;
+                if (bx < sMinX) sMinX = bx;
+                if (by < sMinY) sMinY = by;
+                if (bz < sMinZ) sMinZ = bz;
+                if (bx > sMaxX) sMaxX = bx;
+                if (by > sMaxY) sMaxY = by;
+                if (bz > sMaxZ) sMaxZ = bz;
+                if (weight > bestCoreWeight) {
+                    bestCoreWeight = weight;
+                    coreX = bx;
+                    coreY = by;
+                    coreZ = bz;
                 }
             }
         }
 
-        // Pass 2: fast stride-2 block sampling for cavern volume, ores, lava, and cave biome signatures
-        for (int x = 0; x < 16; x += 2) {
-            for (int z = 0; z < 16; z += 2) {
-                for (int y = yLo; y <= yHi; y += 2) {
-                    mutablePos.set(startX + x, y, startZ + z);
-                    Block b = chunk.getBlockState(mutablePos).getBlock();
-                    total++;
+        // Pass 2: fast ChunkSection scan from bedrock up to surface
+        int stepXZ = scanMode.is("Deep") ? 1 : 2;
+        int stepY = scanMode.is("Fast") ? 2 : 1;
 
-                    if (b == Blocks.AIR || b == Blocks.CAVE_AIR) {
-                        air++;
-                        airYSum += y;
-                        score += 1;
-                    } else if (doLava && b == Blocks.LAVA) {
-                        cLava++;
-                        passLava++;
-                        score += 2;
-                    } else if (doOres) {
-                        if (b == Blocks.DIAMOND_ORE || b == Blocks.DEEPSLATE_DIAMOND_ORE) {
-                            cDiamonds++;
-                            passDiamonds++;
-                            score += 24;
-                            featYSum += y;
-                            featCount++;
-                        } else if (b == Blocks.ANCIENT_DEBRIS) {
-                            cGold++;
-                            passGold++;
-                            score += 38;
-                            featYSum += y;
-                            featCount++;
-                        } else if (b == Blocks.EMERALD_ORE || b == Blocks.DEEPSLATE_EMERALD_ORE) {
-                            cEmeralds++;
-                            passEmeralds++;
-                            score += 16;
-                        } else if (b == Blocks.GOLD_ORE || b == Blocks.DEEPSLATE_GOLD_ORE) {
-                            cGold++;
-                            passGold++;
-                            score += 6;
+        int numBands = Math.max(1, (worldTopExcl - worldBottom + 7) >> 3);
+        int[] airBand = new int[numBands];
+        int totalAir = 0;
+        int totalUndergroundSamples = 0;
+        int aMinX = Integer.MAX_VALUE, aMinZ = Integer.MAX_VALUE;
+        int aMaxX = Integer.MIN_VALUE, aMaxZ = Integer.MIN_VALUE;
+
+        for (int si = 0; si < sections.length; si++) {
+            ChunkSection sec = sections[si];
+            if (sec == null || sec.isEmpty()) continue;
+
+            int secBaseY = (bottomSec + si) << 4;
+            int secTopY = secBaseY + 15;
+            if (secTopY < yLo || secBaseY > yHi) continue;
+
+            int localY0 = Math.max(0, yLo - secBaseY);
+            int localY1 = Math.min(15, yHi - secBaseY);
+
+            for (int z = 0; z < 16; z += stepXZ) {
+                int rowOff = z << 4;
+                int wz = startZ + z;
+                for (int x = 0; x < 16; x += stepXZ) {
+                    int wx = startX + x;
+                    int cSurf = colSurf[rowOff | x];
+                    int colTopY = useFullY ? Math.min(yHi, cSurf - trim) : yHi;
+                    int maxLy = Math.min(localY1, colTopY - secBaseY);
+                    if (maxLy < localY0) continue;
+
+                    for (int ly = localY0; ly <= maxLy; ly += stepY) {
+                        Block b = sec.getBlockState(x, ly, z).getBlock();
+                        int wy = secBaseY + ly;
+                        boolean underground = wy < cSurf - 2;
+
+                        if (underground) totalUndergroundSamples++;
+
+                        if (b == Blocks.AIR || b == Blocks.CAVE_AIR) {
+                            if (underground) {
+                                totalAir++;
+                                int bi = (wy - worldBottom) >> 3;
+                                if (bi >= 0 && bi < numBands) airBand[bi]++;
+                                if (wx < aMinX) aMinX = wx;
+                                if (wz < aMinZ) aMinZ = wz;
+                                if (wx > aMaxX) aMaxX = wx;
+                                if (wz > aMaxZ) aMaxZ = wz;
+                            }
+                            continue;
                         }
-                    }
 
-                    if (doStructs && (b == Blocks.RAIL || b == Blocks.COBWEB)) {
-                        cMineshaft++;
-                        score += 10;
-                    } else if (doBiomes) {
-                        if (b == Blocks.BUDDING_AMETHYST || b == Blocks.AMETHYST_CLUSTER) {
-                            cAmethyst++;
-                            score += 14;
-                            featYSum += y;
-                            featCount++;
-                        } else if (b == Blocks.MOSS_BLOCK) {
-                            cLush++;
-                            score += 2;
-                        } else if (b == Blocks.POINTED_DRIPSTONE) {
-                            cDripstone++;
-                            score += 2;
+                        // Natural structure signatures
+                        if (b == Blocks.COBWEB || b == Blocks.RAIL || b == Blocks.OAK_FENCE) {
+                            if (underground) natMineshaft++;
+                        } else if (b == Blocks.MOSSY_COBBLESTONE) {
+                            if (underground) natDungeon++;
+                        } else if (b == Blocks.TUFF_BRICKS) {
+                            if (underground) natTrial++;
+                        } else if (b == Blocks.BUDDING_AMETHYST || b == Blocks.AMETHYST_CLUSTER) {
+                            natGeode++;
+                        } else if (b == Blocks.STONE_BRICKS || b == Blocks.CRACKED_STONE_BRICKS || b == Blocks.IRON_BARS) {
+                            if (underground) natStronghold++;
+                        }
+
+                        int weight = 0;
+                        boolean isPlayerSign = false;
+
+                        // Tier 1 non-BE base signs (always tracked)
+                        if (b == Blocks.NETHER_PORTAL) {
+                            portals++;
+                            weight = 100;
+                            isPlayerSign = true;
+                        } else if (b == Blocks.ANVIL || b == Blocks.CHIPPED_ANVIL || b == Blocks.DAMAGED_ANVIL
+                                || b == Blocks.RESPAWN_ANCHOR || b == Blocks.LODESTONE) {
+                            tier1Blocks++;
+                            weight = 86;
+                            isPlayerSign = true;
+                        } else if (doBuild && (b == Blocks.CRAFTING_TABLE || b == Blocks.GRINDSTONE
+                                || b == Blocks.SMITHING_TABLE || b == Blocks.STONECUTTER
+                                || b == Blocks.LOOM || b == Blocks.CARTOGRAPHY_TABLE
+                                || b == Blocks.FLETCHING_TABLE)) {
+                            workstations++;
+                            weight = 48;
+                            isPlayerSign = true;
+                        } else if (doRs && (b == Blocks.REDSTONE_WIRE || b == Blocks.REPEATER
+                                || b == Blocks.COMPARATOR || b == Blocks.OBSERVER
+                                || b == Blocks.PISTON || b == Blocks.STICKY_PISTON
+                                || b == Blocks.REDSTONE_LAMP || b == Blocks.SLIME_BLOCK
+                                || b == Blocks.HONEY_BLOCK || b == Blocks.REDSTONE_BLOCK
+                                || b == Blocks.TARGET || b == Blocks.DAYLIGHT_DETECTOR)) {
+                            redstone++;
+                            weight = 56;
+                            isPlayerSign = true;
+                        } else if (doFarm && (b == Blocks.FARMLAND || b == Blocks.WHEAT
+                                || b == Blocks.CARROTS || b == Blocks.POTATOES
+                                || b == Blocks.BEETROOTS || b == Blocks.SUGAR_CANE
+                                || b == Blocks.NETHER_WART || b == Blocks.BAMBOO)) {
+                            if (underground) {
+                                farms++;
+                                weight = 44;
+                                isPlayerSign = true;
+                            }
+                        } else if (doLight && underground && (b == Blocks.TORCH || b == Blocks.WALL_TORCH
+                                || b == Blocks.SOUL_TORCH || b == Blocks.SOUL_WALL_TORCH
+                                || b == Blocks.LANTERN || b == Blocks.SOUL_LANTERN
+                                || b == Blocks.SEA_LANTERN || b == Blocks.GLOWSTONE
+                                || b == Blocks.END_ROD || b == Blocks.SHROOMLIGHT
+                                || b == Blocks.JACK_O_LANTERN)) {
+                            lights++;
+                            weight = 24;
+                            isPlayerSign = true;
+                        } else if (doBuild && underground && (b == Blocks.LADDER || b == Blocks.SCAFFOLDING
+                                || b == Blocks.GLASS || b == Blocks.CAULDRON
+                                || b == Blocks.WATER_CAULDRON || b == Blocks.LAVA_CAULDRON
+                                || b == Blocks.COMPOSTER || b == Blocks.JUKEBOX
+                                || b == Blocks.NOTE_BLOCK || b == Blocks.CAMPFIRE
+                                || b == Blocks.SOUL_CAMPFIRE)) {
+                            utilityBlocks++;
+                            weight = 28;
+                            isPlayerSign = true;
+                        } else if (doBuild && underground && (b == Blocks.SPRUCE_PLANKS
+                                || b == Blocks.BIRCH_PLANKS || b == Blocks.DARK_OAK_PLANKS
+                                || b == Blocks.POLISHED_DEEPSLATE)) {
+                            buildBlocks++;
+                        }
+
+                        if (isPlayerSign) {
+                            hasSignBox = true;
+                            if (wx < sMinX) sMinX = wx;
+                            if (wy < sMinY) sMinY = wy;
+                            if (wz < sMinZ) sMinZ = wz;
+                            if (wx > sMaxX) sMaxX = wx;
+                            if (wy > sMaxY) sMaxY = wy;
+                            if (wz > sMaxZ) sMaxZ = wz;
+                            if (weight > bestCoreWeight) {
+                                bestCoreWeight = weight;
+                                coreX = wx;
+                                coreY = wy;
+                                coreZ = wz;
+                            }
                         }
                     }
                 }
             }
         }
 
-        passAir += air;
-        passTotal += total;
+        // Isolate the densest contiguous 8-block vertical cavern band so highlight boxes hug actual caves
+        int peakBand = 0;
+        int peakAir = 0;
+        for (int i = 0; i < numBands; i++) {
+            if (airBand[i] > peakAir) {
+                peakAir = airBand[i];
+                peakBand = i;
+            }
+        }
+        int bandThreshold = Math.max(2, peakAir / 3);
+        int bStart = peakBand, bEnd = peakBand;
+        while (bStart > 0 && airBand[bStart - 1] >= bandThreshold) bStart--;
+        while (bEnd + 1 < numBands && airBand[bEnd + 1] >= bandThreshold) bEnd++;
 
-        int airPct = total > 0 ? (int) Math.round((air * 100.0) / total) : 0;
-        boolean qualifies = airPct >= minAirRatio.intValue()
-                || cSpawners > 0
-                || cTrials > 0
-                || cSculk > 0
-                || cAmethyst >= 2
-                || (cMineshaft >= 2 && airPct >= 10)
-                || cDiamonds >= 2;
+        int cavMinY = worldBottom + (bStart << 3);
+        int cavMaxY = Math.min(worldTopExcl - 1, worldBottom + ((bEnd + 1) << 3));
+        boolean hasCavern = totalAir >= (scanMode.is("Deep") ? 180 : scanMode.is("Fast") ? 28 : 55) && aMinX <= aMaxX;
+        int openPct = totalUndergroundSamples > 0 ? Math.min(100, (int) Math.round(totalAir * 100.0 / totalUndergroundSamples)) : 0;
 
-        if (!qualifies || score <= 0) return;
-
-        String type;
-        int color;
-        if (cSculk > 0) {
-            type = "ANCIENT CITY";
-            color = 0xFF00B4D8;
-        } else if (cTrials > 0) {
-            type = "TRIAL";
-            color = 0xFFFF9F1C;
-        } else if (cSpawners > 0) {
-            type = "SPAWNER";
-            color = 0xFFFF595E;
-        } else if (cAmethyst >= 2) {
-            type = "GEODE";
-            color = 0xFFC77DFF;
-        } else if (cMineshaft >= 2) {
-            type = "MINESHAFT";
-            color = 0xFFE9C46A;
-        } else if (cDiamonds >= 2) {
-            type = "DIAMONDS";
-            color = 0xFF4DEEEA;
-        } else if (cLush >= 4) {
-            type = "LUSH";
-            color = 0xFF8AC926;
-        } else if (cDripstone >= 5) {
-            type = "DRIPSTONE";
-            color = 0xFFD4A373;
-        } else if (cLava >= 12) {
-            type = "LAVA LAKE";
-            color = 0xFFFF7B54;
-        } else {
-            type = "CAVERN";
-            color = 0xFF28DCBE;
+        if (!hasSignBox && hasCavern) {
+            coreX = (aMinX + aMaxX) / 2;
+            coreY = (cavMinY + cavMaxY) / 2;
+            coreZ = (aMinZ + aMaxZ) / 2;
         }
 
-        int targetY;
-        if (featCount > 0) {
-            targetY = (int) Math.round(featYSum / (double) featCount);
-        } else if (air > 0) {
-            targetY = (int) Math.round(airYSum / (double) air);
-        } else {
-            targetY = (yLo + yHi) / 2;
+        boolean isSurfaceCol = hasSignBox && sMinY >= chunkMaxSurf - 3;
+
+        return new ChunkScan(
+                chunkX, chunkZ, nowMs, openPct,
+                hasCavern ? aMinX : startX, cavMinY, hasCavern ? aMinZ : startZ,
+                hasCavern ? aMaxX + stepXZ : startX + 16, cavMaxY, hasCavern ? aMaxZ + stepXZ : startZ + 16,
+                hasCavern,
+                hasSignBox, sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ,
+                coreX, coreY, coreZ,
+                shulkers, enderChests, beacons, underBeds, surfBeds,
+                portals, tier1Blocks, workstations,
+                chests, barrels, hoppers, furnaces,
+                redstone, farms, lights, utilityBlocks, buildBlocks, signs,
+                spawners, trialSpawners, sculk,
+                natMineshaft, natDungeon, natTrial, natGeode, natStronghold,
+                isSurfaceCol
+        );
+    }
+
+    private void rebuildPublished(MinecraftClient mc) {
+        int minBase = minBasePct.intValue();
+        boolean hideNat = ignoreNatural.get();
+        boolean showCaves = highlightCaves.get();
+        int minCave = minCavePct.intValue();
+
+        long airSum = 0;
+        int scanned = cache.size();
+        int baseCount = 0;
+        int signCount = 0;
+        int caveCount = 0;
+
+        List<Target> candidates = new ArrayList<>(Math.min(scanned, 64));
+
+        for (ChunkScan s : cache.values()) {
+            airSum += s.openPct;
+
+            boolean isDungeon = s.spawners > 0 && (s.natDungeon >= 1 || (s.shulkers + s.enderChests + s.beacons + s.underBeds + s.workstations + s.redstone + s.portals) == 0);
+            boolean isTrial = s.trialSpawners > 0 || s.natTrial >= 3;
+            boolean isAncient = s.sculk > 0;
+            boolean isMineshaft = s.natMineshaft >= 2 && (s.shulkers + s.enderChests + s.beacons + s.underBeds + s.redstone + s.farms + s.portals) == 0;
+            boolean isStronghold = s.natStronghold >= 3 && (s.shulkers + s.enderChests + s.beacons + s.underBeds + s.redstone + s.farms + s.portals) == 0;
+            boolean isGeode = s.natGeode >= 2;
+            boolean anyNat = isDungeon || isTrial || isAncient || isMineshaft || isStronghold || isGeode;
+
+            int containers = s.chests + s.barrels;
+            int nonNatContainers = anyNat ? Math.max(0, containers - 3) : containers;
+            int nonNatLights = (isMineshaft || isTrial || isAncient || isStronghold) ? Math.max(0, s.lights - 4) : s.lights;
+
+            // Compute confidence % from distinct tiers and evidence (independent of scan stride)
+            int conf = 0;
+            int cats = 0;
+            if (s.shulkers > 0) { conf += 58 + Math.min(24, (s.shulkers - 1) * 8); cats++; }
+            if (s.enderChests > 0) { conf += 48; cats++; }
+            if (s.beacons > 0) { conf += 68; cats++; }
+            if (s.underBeds > 0) { conf += 40; cats++; }
+            else if (s.surfBeds > 0 && s.isSurfaceColumn && s.shulkers == 0 && s.enderChests == 0 && s.redstone == 0) { conf += 8; }
+            if (s.portals > 0) { conf += 44; cats++; }
+            if (s.tier1Blocks > 0) { conf += 38; cats++; }
+            if (s.workstations > 0) { conf += s.workstations >= 2 ? 30 : 20; cats++; }
+            if (s.redstone > 0) { conf += Math.min(46, s.redstone * 11); cats++; }
+            if (s.hoppers > 0) { conf += Math.min(46, s.hoppers * 15); cats++; }
+            if (nonNatContainers > 0) { conf += Math.min(48, nonNatContainers * 11); cats++; }
+            if (s.furnaces > 0) { conf += Math.min(26, s.furnaces * 9); cats++; }
+            if (s.farms > 0) { conf += Math.min(34, s.farms * 7); cats++; }
+            if (s.signs > 0) { conf += 14; }
+            if (s.utilityBlocks > 0) { conf += Math.min(20, s.utilityBlocks * 6); }
+            if (nonNatLights > 0) { conf += Math.min(20, nonNatLights * 5); }
+            if (s.buildBlocks >= 3 && !anyNat) { conf += 12; }
+            if (cats >= 3) conf += 14;
+            if (conf > 99) conf = 99;
+
+            boolean strongPlayer = s.shulkers > 0 || s.enderChests > 0 || s.beacons > 0
+                    || s.portals > 0 || s.tier1Blocks > 0 || s.underBeds > 0
+                    || s.redstone >= 2 || s.hoppers >= 2 || nonNatContainers >= 3 || s.farms >= 2;
+
+            Kind kind = null;
+            String tag = null;
+            int score = 0;
+
+            if (strongPlayer || conf >= minBase) {
+                if (s.beacons > 0 || (s.shulkers > 0 && (s.underBeds > 0 || s.workstations > 0 || s.redstone > 0))
+                        || (conf >= 65 && cats >= 3)) {
+                    kind = Kind.BASE;
+                    tag = "BASE";
+                    score = 500 + conf * 3;
+                    baseCount++;
+                } else if (s.shulkers > 0 || s.enderChests > 0 || nonNatContainers >= 3
+                        || (nonNatContainers >= 1 && s.hoppers >= 1)) {
+                    kind = Kind.STASH;
+                    tag = "STASH";
+                    score = 420 + conf * 2 + s.shulkers * 25 + nonNatContainers * 6;
+                    baseCount++;
+                } else if (s.redstone >= 2 || s.hoppers >= 2 || s.farms >= 2) {
+                    kind = Kind.FARM;
+                    tag = s.redstone >= s.farms ? "REDSTONE" : "FARM";
+                    score = 340 + conf * 2;
+                    signCount++;
+                } else if (strongPlayer) {
+                    kind = Kind.BASE;
+                    tag = "SIGN";
+                    score = 290 + conf * 2;
+                    signCount++;
+                } else if (!anyNat && (nonNatLights >= 2 || s.utilityBlocks >= 2 || s.workstations >= 1 || nonNatContainers >= 1 || s.furnaces >= 1 || s.signs > 0)) {
+                    kind = Kind.EXPLORED;
+                    tag = "LIT";
+                    score = 200 + conf;
+                    signCount++;
+                }
+            }
+
+            if (kind == null && anyNat && !hideNat) {
+                kind = Kind.NATURAL;
+                if (isAncient) tag = "ANCIENT";
+                else if (isTrial) tag = "TRIAL";
+                else if (isDungeon) tag = "DUNGEON";
+                else if (isMineshaft) tag = "MINESHAFT";
+                else if (isStronghold) tag = "STRONGHOLD";
+                else tag = "GEODE";
+                score = 120 + (s.spawners + s.trialSpawners) * 20;
+            }
+
+            if (kind == null && showCaves && s.hasCavern && s.openPct >= minCave) {
+                kind = Kind.CAVERN;
+                tag = "CAVERN";
+                score = s.openPct;
+                caveCount++;
+            } else if (kind != null && s.hasCavern && s.openPct >= minCave) {
+                caveCount++;
+            }
+
+            if (kind == null) continue;
+
+            // Choose tight bounding box: sign cluster for base signs, densest cave band for caverns
+            double bx0, by0, bz0, bx1, by1, bz1;
+            if (kind.isBaseSign() && s.hasSignBox) {
+                double pad = (s.sMaxX - s.sMinX <= 1 && s.sMaxZ - s.sMinZ <= 1) ? 0.85 : 0.65;
+                bx0 = s.sMinX - pad;
+                by0 = s.sMinY - 0.35;
+                bz0 = s.sMinZ - pad;
+                bx1 = s.sMaxX + 1.0 + pad;
+                by1 = s.sMaxY + 1.0 + 0.35;
+                bz1 = s.sMaxZ + 1.0 + pad;
+                // Cap runaway single-chunk spread to keep boxes focused around the core if needed
+                if (by1 - by0 > 28) {
+                    by0 = Math.max(by0, s.coreY - 12);
+                    by1 = Math.min(by1, s.coreY + 14);
+                }
+            } else {
+                bx0 = s.cavMinX;
+                by0 = s.cavMinY;
+                bz0 = s.cavMinZ;
+                bx1 = s.cavMaxX;
+                by1 = s.cavMaxY;
+            }
+
+            StringBuilder det = new StringBuilder();
+            if (kind == Kind.CAVERN) {
+                det.append(s.openPct).append("% open  Y").append(s.cavMinY).append("..").append(s.cavMaxY);
+            } else if (kind == Kind.NATURAL) {
+                if (s.spawners > 0) appendSep(det, s.spawners + " spw");
+                if (s.trialSpawners > 0) appendSep(det, s.trialSpawners + " trial");
+                if (s.sculk > 0) appendSep(det, "sculk");
+                if (s.chests > 0) appendSep(det, s.chests + " ch");
+                if (det.isEmpty()) det.append(s.openPct).append("% open");
+            } else {
+                if (s.shulkers > 0) appendSep(det, s.shulkers + " shk");
+                if (s.enderChests > 0) appendSep(det, s.enderChests + " ec");
+                if (s.beacons > 0) appendSep(det, s.beacons + " bcn");
+                if (s.underBeds > 0) appendSep(det, s.underBeds + " bed");
+                if (containers > 0) appendSep(det, containers + " ch");
+                if (s.hoppers > 0) appendSep(det, s.hoppers + " hop");
+                if (s.redstone > 0) appendSep(det, s.redstone + " rs");
+                if (s.portals > 0) appendSep(det, "portal");
+                if (s.tier1Blocks > 0) appendSep(det, s.tier1Blocks + " t1");
+                if (s.workstations > 0) appendSep(det, s.workstations + " ws");
+                if (s.furnaces > 0) appendSep(det, s.furnaces + " fn");
+                if (s.farms > 0) appendSep(det, s.farms + " farm");
+                if (s.lights > 0 && det.length() < 18) appendSep(det, s.lights + " lt");
+                if (det.isEmpty()) det.append(s.openPct).append("% open");
+            }
+
+            candidates.add(new Target(
+                    s.cx, s.cz, kind, tag, conf, score, s.openPct,
+                    s.coreX, s.coreY, s.coreZ,
+                    bx0, by0, bz0, bx1, by1, bz1,
+                    (bx0 + bx1) * 0.5, (by0 + by1) * 0.5, (bz0 + bz1) * 0.5,
+                    s.hasCavern && s.openPct >= minCave,
+                    s.cavMinX, s.cavMinY, s.cavMinZ, s.cavMaxX, s.cavMaxY, s.cavMaxZ,
+                    det.toString()
+            ));
         }
 
-        StringBuilder det = new StringBuilder();
-        if (cTrials > 0) det.append(cTrials).append(" trial");
-        if (cSpawners > 0) appendSep(det, cSpawners + " spw");
-        if (cChests > 0) appendSep(det, cChests + " chest");
-        if (cDiamonds > 0) appendSep(det, cDiamonds + " dia");
-        if (cGold > 0) appendSep(det, cGold + " gld");
-        if (cEmeralds > 0) appendSep(det, cEmeralds + " em");
-        if (det.isEmpty()) det.append(airPct).append("% open");
+        // Priority sort: BASE > STASH > FARM > EXPLORED > NATURAL > CAVERN, then confidence/score
+        candidates.sort((a, b) -> {
+            int p = Integer.compare(b.kind.priority, a.kind.priority);
+            if (p != 0) return p;
+            int sc = Integer.compare(b.score, a.score);
+            if (sc != 0) return sc;
+            return Integer.compare(b.openPct, a.openPct);
+        });
 
-        passCandidates.add(new CaveSpot(
-                chunk.getPos().x, chunk.getPos().z,
-                startX + 8.0, targetY + 0.5, startZ + 8.0,
-                score, airPct, type, color,
-                cDiamonds, cGold, cEmeralds, cSpawners, cTrials, cLava,
-                det.toString()
-        ));
+        // Deduplicate plain caverns within 2 chunks so one large cave doesn't clutter the view
+        int cap = Math.max(1, maxShown.intValue());
+        List<Target> picked = new ArrayList<>(cap);
+        for (Target t : candidates) {
+            if (t.kind == Kind.CAVERN || t.kind == Kind.NATURAL) {
+                boolean nearExisting = false;
+                for (Target ex : picked) {
+                    int dx = t.cx - ex.cx, dz = t.cz - ex.cz;
+                    if (dx * dx + dz * dz < 5) {
+                        nearExisting = true;
+                        break;
+                    }
+                }
+                if (nearExisting) continue;
+            }
+            picked.add(t);
+            if (picked.size() >= cap) break;
+        }
+
+        Target[] arr = picked.toArray(new Target[0]);
+        int rowsShown = Math.min(hudRows.intValue(), arr.length);
+        int avgOpen = scanned > 0 ? (int) Math.round(airSum / (double) scanned) : 0;
+
+        int w = Math.max(176, Gfx.width("CAVE ANALYZER") + Gfx.width("SURF-BR 100%") + 34);
+        if (mc.player != null) {
+            double px = mc.player.getX(), pz = mc.player.getZ();
+            for (int i = 0; i < rowsShown; i++) {
+                Target t = arr[i];
+                String left = t.kind.isBaseSign() ? (t.tag + " " + t.confidence + "%") : t.tag;
+                String right = BaseFinder.compass(t.coreX - px, t.coreZ - pz) + " "
+                        + BaseFinder.fmtDist(Math.hypot(t.coreX - px, t.coreZ - pz))
+                        + "  Y" + t.coreY;
+                w = Math.max(w, 20 + Gfx.width(left) + 14 + Gfx.width(right) + 10);
+            }
+        }
+        int h = 23 + Math.max(1, rowsShown) * 12 + 22 + 9;
+
+        activeTargets = arr;
+        hudSnap = new HudSnapshot(arr, baseCount, signCount, caveCount, scanned, sweepQueue.size(), avgOpen, w, h);
     }
 
     private static void appendSep(StringBuilder sb, String part) {
@@ -377,132 +902,247 @@ public final class CaveAnalyzerModule extends HudModule implements HudOverlay {
         sb.append(part);
     }
 
-    private void finalizeSweep(MinecraftClient mc) {
-        passCandidates.sort(Comparator.comparingInt(CaveSpot::score).reversed());
+    // ---- Zero-allocation 3D near-plane + 2D Liang-Barsky clipped line renderer ----
 
-        int cap = Math.max(1, maxMarkers.intValue());
-        List<CaveSpot> picked = new ArrayList<>(cap);
-        for (CaveSpot c : passCandidates) {
-            boolean tooClose = false;
-            for (CaveSpot existing : picked) {
-                int dcx = c.cx - existing.cx;
-                int dcz = c.cz - existing.cz;
-                if (dcx * dcx + dcz * dcz < 4) {
-                    tooClose = true;
-                    break;
+    private boolean clipAndLine(DrawContext ctx,
+                                double x1, double y1, double z1,
+                                double x2, double y2, double z2,
+                                double cx, double cy, double cz,
+                                double fx, double fy, double fz,
+                                double rx, double rz,
+                                double ux, double uy, double uz,
+                                double invTanX, double invTanY,
+                                int w, int h, int color, float width) {
+        double dx1 = x1 - cx, dy1 = y1 - cy, dz1 = z1 - cz;
+        double dx2 = x2 - cx, dy2 = y2 - cy, dz2 = z2 - cz;
+
+        double az = dx1 * fx + dy1 * fy + dz1 * fz;
+        double bz = dx2 * fx + dy2 * fy + dz2 * fz;
+        if (az <= NEAR && bz <= NEAR) return false;
+
+        double ax = dx1 * rx + dz1 * rz;
+        double ay = dx1 * ux + dy1 * uy + dz1 * uz;
+        double bx = dx2 * rx + dz2 * rz;
+        double by = dx2 * ux + dy2 * uy + dz2 * uz;
+
+        if (az < NEAR) {
+            double t = (NEAR - az) / (bz - az);
+            ax += (bx - ax) * t;
+            ay += (by - ay) * t;
+            az = NEAR;
+        } else if (bz < NEAR) {
+            double t = (NEAR - bz) / (az - bz);
+            bx += (ax - bx) * t;
+            by += (ay - by) * t;
+            bz = NEAR;
+        }
+
+        double sx1 = ((ax / az) * invTanX * 0.5 + 0.5) * w;
+        double sy1 = (-(ay / az) * invTanY * 0.5 + 0.5) * h;
+        double sx2 = ((bx / bz) * invTanX * 0.5 + 0.5) * w;
+        double sy2 = (-(by / bz) * invTanY * 0.5 + 0.5) * h;
+
+        if (!clip2D(sx1, sy1, sx2, sy2, -4.0, -4.0, w + 4.0, h + 4.0)) return false;
+        Gfx.smoothLine(ctx, clipX0, clipY0, clipX1, clipY1, color, width);
+        return true;
+    }
+
+    private boolean clip2D(double x1, double y1, double x2, double y2,
+                           double minX, double minY, double maxX, double maxY) {
+        double dx = x2 - x1;
+        double dy = y2 - y1;
+        double t0 = 0.0;
+        double t1 = 1.0;
+
+        for (int edge = 0; edge < 4; edge++) {
+            double p, q;
+            switch (edge) {
+                case 0 -> { p = -dx; q = x1 - minX; }
+                case 1 -> { p = dx;  q = maxX - x1; }
+                case 2 -> { p = -dy; q = y1 - minY; }
+                default -> { p = dy; q = maxY - y1; }
+            }
+            if (Math.abs(p) < 1e-9) {
+                if (q < 0.0) return false;
+            } else {
+                double r = q / p;
+                if (p < 0.0) {
+                    if (r > t1) return false;
+                    if (r > t0) t0 = r;
+                } else {
+                    if (r < t0) return false;
+                    if (r < t1) t1 = r;
                 }
             }
-            if (!tooClose) {
-                picked.add(c);
-                if (picked.size() >= cap) break;
+        }
+
+        clipX0 = x1 + t0 * dx;
+        clipY0 = y1 + t0 * dy;
+        clipX1 = x1 + t1 * dx;
+        clipY1 = y1 + t1 * dy;
+        return true;
+    }
+
+    private void drawBox3D(DrawContext ctx, double x0, double y0, double z0, double x1, double y1, double z1,
+                           double cx, double cy, double cz,
+                           double fx, double fy, double fz,
+                           double rx, double rz,
+                           double ux, double uy, double uz,
+                           double invTanX, double invTanY,
+                           int w, int h, int color, float alpha, float lw, String mode, boolean floorCross) {
+        if (alpha <= 0.02f) return;
+        int fullCol = Theme.alpha(color, alpha);
+
+        if ("Wireframe".equals(mode) || "Grid Box".equals(mode)) {
+            // Bottom ring
+            clipAndLine(ctx, x0, y0, z0, x1, y0, z0, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+            clipAndLine(ctx, x1, y0, z0, x1, y0, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+            clipAndLine(ctx, x1, y0, z1, x0, y0, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+            clipAndLine(ctx, x0, y0, z1, x0, y0, z0, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+            // Top ring
+            clipAndLine(ctx, x0, y1, z0, x1, y1, z0, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+            clipAndLine(ctx, x1, y1, z0, x1, y1, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+            clipAndLine(ctx, x1, y1, z1, x0, y1, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+            clipAndLine(ctx, x0, y1, z1, x0, y1, z0, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+            // Vertical pillars
+            clipAndLine(ctx, x0, y0, z0, x0, y1, z0, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+            clipAndLine(ctx, x1, y0, z0, x1, y1, z0, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+            clipAndLine(ctx, x1, y0, z1, x1, y1, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+            clipAndLine(ctx, x0, y0, z1, x0, y1, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+
+            if ("Grid Box".equals(mode)) {
+                double ym = (y0 + y1) * 0.5;
+                int subCol = Theme.alpha(color, alpha * 0.42f);
+                float subW = Math.max(0.55f, lw * 0.65f);
+                clipAndLine(ctx, x0, ym, z0, x1, ym, z0, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, subCol, subW);
+                clipAndLine(ctx, x1, ym, z0, x1, ym, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, subCol, subW);
+                clipAndLine(ctx, x1, ym, z1, x0, ym, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, subCol, subW);
+                clipAndLine(ctx, x0, ym, z1, x0, ym, z0, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, subCol, subW);
+            }
+        } else {
+            // "Box + Corners": faint wireframe body + crisp 3D corner caps
+            int faintCol = Theme.alpha(color, alpha * 0.28f);
+            float faintW = Math.max(0.55f, lw * 0.65f);
+            clipAndLine(ctx, x0, y0, z0, x1, y0, z0, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, faintCol, faintW);
+            clipAndLine(ctx, x1, y0, z0, x1, y0, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, faintCol, faintW);
+            clipAndLine(ctx, x1, y0, z1, x0, y0, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, faintCol, faintW);
+            clipAndLine(ctx, x0, y0, z1, x0, y0, z0, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, faintCol, faintW);
+            clipAndLine(ctx, x0, y1, z0, x1, y1, z0, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, faintCol, faintW);
+            clipAndLine(ctx, x1, y1, z0, x1, y1, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, faintCol, faintW);
+            clipAndLine(ctx, x1, y1, z1, x0, y1, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, faintCol, faintW);
+            clipAndLine(ctx, x0, y1, z1, x0, y1, z0, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, faintCol, faintW);
+            clipAndLine(ctx, x0, y0, z0, x0, y1, z0, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, faintCol, faintW);
+            clipAndLine(ctx, x1, y0, z0, x1, y1, z0, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, faintCol, faintW);
+            clipAndLine(ctx, x1, y0, z1, x1, y1, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, faintCol, faintW);
+            clipAndLine(ctx, x0, y0, z1, x0, y1, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, faintCol, faintW);
+
+            double lx = Math.min(2.6, (x1 - x0) * 0.28);
+            double ly = Math.min(2.6, (y1 - y0) * 0.28);
+            double lz = Math.min(2.6, (z1 - z0) * 0.28);
+
+            for (int ix = 0; ix < 2; ix++) {
+                double px = ix == 0 ? x0 : x1;
+                double dx = ix == 0 ? lx : -lx;
+                for (int iy = 0; iy < 2; iy++) {
+                    double py = iy == 0 ? y0 : y1;
+                    double dy = iy == 0 ? ly : -ly;
+                    for (int iz = 0; iz < 2; iz++) {
+                        double pz = iz == 0 ? z0 : z1;
+                        double dz = iz == 0 ? lz : -lz;
+                        clipAndLine(ctx, px, py, pz, px + dx, py, pz, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+                        clipAndLine(ctx, px, py, pz, px, py + dy, pz, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+                        clipAndLine(ctx, px, py, pz, px, py, pz + dz, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, fullCol, lw);
+                    }
+                }
             }
         }
 
-        openPercent = passTotal > 0 ? (int) Math.round((passAir * 100.0) / passTotal) : 0;
-        totalDiamonds = passDiamonds;
-        totalGold = passGold;
-        totalEmeralds = passEmeralds;
-        totalSpawners = passSpawners;
-        totalLava = passLava;
-
-        int hudRows = Math.min(4, picked.size());
-        int w = Math.max(172, Gfx.width("CAVE ANALYZER") + Gfx.width("100% OPEN") + 42);
-        if (mc.player != null) {
-            double px = mc.player.getX(), pz = mc.player.getZ();
-            for (int i = 0; i < hudRows; i++) {
-                CaveSpot cs = picked.get(i);
-                String left = cs.type;
-                String right = BaseFinder.compass(cs.wx - px, cs.wz - pz) + " "
-                        + BaseFinder.fmtDist(Math.hypot(cs.wx - px, cs.wz - pz))
-                        + "  Y" + (int) Math.floor(cs.wy);
-                w = Math.max(w, 22 + Gfx.width(left) + 14 + Gfx.width(right) + 12);
-            }
+        if (floorCross) {
+            int crossCol = Theme.alpha(color, alpha * 0.45f);
+            float crossW = Math.max(0.55f, lw * 0.65f);
+            clipAndLine(ctx, x0, y0, z0, x1, y0, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, crossCol, crossW);
+            clipAndLine(ctx, x1, y0, z0, x0, y0, z1, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY, w, h, crossCol, crossW);
         }
-
-        cachedHudW = w;
-        cachedHudH = 26 + Math.max(1, hudRows) * 12 + 34 + 12;
-        hotspots = picked.toArray(new CaveSpot[0]);
     }
 
-    /** Exact same orthonormal camera projection as StorageFinderModule (no Matrix3x2fStack or Overlay3D dependency). */
-    private static double[] projectPoint(double wx, double wy, double wz,
-                                         double cx, double cy, double cz,
-                                         double fx, double fy, double fz,
-                                         double rx, double rz,
-                                         double ux, double uy, double uz,
-                                         double invTanHalfAspect, double invTanHalf,
-                                         int w, int h) {
-        double dx = wx - cx, dy = wy - cy, dz = wz - cz;
-        double pz = dx * fx + dy * fy + dz * fz;
-        double px = dx * rx + dz * rz;
-        double py = dx * ux + dy * uy + dz * uz;
-        if (pz <= NEAR) {
-            return new double[]{ px, py, pz };
-        }
-        double ndcX = (px / pz) * invTanHalfAspect;
-        double ndcY = -(py / pz) * invTanHalf;
-        return new double[]{ (ndcX * 0.5 + 0.5) * w, (ndcY * 0.5 + 0.5) * h, pz };
-    }
-
-    private static void drawSharpBracket(DrawContext ctx, int sx, int sy, int r, int col, float alpha, boolean focused) {
-        int len = Math.max(2, (r >> 1) + 1);
+    private static void drawBrackets2D(DrawContext ctx, int sx, int sy, int r, int col, float alpha, boolean focused) {
+        int len = Math.max(3, (r >> 1) + 1);
         int x1 = sx - r, y1 = sy - r, x2 = sx + r, y2 = sy + r;
         int stroke = Theme.alpha(focused ? 0xFFFFFFFF : col, alpha);
         int shadow = Theme.alpha(0xFF000000, 0.55f * alpha);
 
-        if (focused) {
-            Gfx.rect(ctx, x1, y1, r * 2, r * 2, Theme.alpha(col, 0.16f * alpha));
-            Gfx.border(ctx, x1 - 1, y1 - 1, r * 2 + 2, r * 2 + 2, Theme.alpha(col, 0.90f * alpha));
-        }
-
-        // Top-Left
         Gfx.rect(ctx, x1 - 1, y1 - 1, len + 2, 1, shadow);
         Gfx.rect(ctx, x1 - 1, y1 - 1, 1, len + 2, shadow);
         Gfx.rect(ctx, x1, y1, len, 1, stroke);
         Gfx.rect(ctx, x1, y1, 1, len, stroke);
-        // Top-Right
+
         Gfx.rect(ctx, x2 - len - 1, y1 - 1, len + 2, 1, shadow);
         Gfx.rect(ctx, x2, y1 - 1, 1, len + 2, shadow);
         Gfx.rect(ctx, x2 - len, y1, len, 1, stroke);
         Gfx.rect(ctx, x2 - 1, y1, 1, len, stroke);
-        // Bottom-Left
+
         Gfx.rect(ctx, x1 - 1, y2, len + 2, 1, shadow);
         Gfx.rect(ctx, x1 - 1, y2 - len - 1, 1, len + 2, shadow);
         Gfx.rect(ctx, x1, y2 - 1, len, 1, stroke);
         Gfx.rect(ctx, x1, y2 - len, 1, len, stroke);
-        // Bottom-Right
+
         Gfx.rect(ctx, x2 - len - 1, y2, len + 2, 1, shadow);
         Gfx.rect(ctx, x2, y2 - len - 1, 1, len + 2, shadow);
         Gfx.rect(ctx, x2 - len, y2 - 1, len, 1, stroke);
         Gfx.rect(ctx, x2 - 1, y2 - len, 1, len, stroke);
-
-        Gfx.rect(ctx, sx, sy, 1, 1, Theme.alpha(0xFFFFFFFF, (focused ? 1.0f : 0.78f) * alpha));
     }
 
-    private static void drawPillTag(DrawContext ctx, int sx, int sy, int r, String top, String sub, int col, float alpha, boolean focused) {
-        int topW = Gfx.width(top);
-        int subW = sub != null ? Gfx.width(sub) : 0;
-        int pw = Math.max(topW, subW) + 8;
-        int ph = sub != null ? 20 : 11;
-        int px = sx - pw / 2;
-        int py = sy - r - ph - 3;
+    private static void drawOffscreenChevron(DrawContext ctx, double ex, double ey, double ux, double uy, int color, float alpha) {
+        double wing = 5.0;
+        double spread = 3.6;
+        double bx = ex - ux * wing;
+        double by = ey - uy * wing;
+        double px = -uy * spread;
+        double py = ux * spread;
 
-        if (focused) {
-            Gfx.roundRect(ctx, px - 1, py - 1, pw + 2, ph + 2, 4, Theme.alpha(col, 0.42f * alpha));
+        int shadow = Theme.alpha(0xFF000000, 0.55f * alpha);
+        int col = Theme.alpha(color, alpha);
+        Gfx.smoothLine(ctx, bx + px, by + py, ex, ey, shadow, 2.4f);
+        Gfx.smoothLine(ctx, bx - px, by - py, ex, ey, shadow, 2.4f);
+        Gfx.smoothLine(ctx, bx + px, by + py, ex, ey, col, 1.3f);
+        Gfx.smoothLine(ctx, bx - px, by - py, ex, ey, col, 1.3f);
+    }
+
+    private static void drawTag(DrawContext ctx, int sx, int sy, String line1, String line2, int color, float alpha, boolean focused) {
+        int w1 = Gfx.width(line1);
+        int w2 = line2 != null ? Gfx.width(line2) : 0;
+        int pw = Math.max(w1, w2) + 10;
+        int ph = line2 != null ? 21 : 12;
+        int px = sx - pw / 2;
+        int py = sy - ph - 6;
+
+        Gfx.roundRect(ctx, px, py, pw, ph, 3, Theme.alpha(0xFF0A0E15, (focused ? 0.90f : 0.78f) * alpha));
+        Gfx.rect(ctx, px, py + 2, 2, ph - 4, Theme.alpha(color, alpha));
+        Gfx.text(ctx, line1, px + 6, py + 2, Theme.alpha(focused ? 0xFFFFFFFF : 0xFFE6EDF5, alpha));
+        if (line2 != null) {
+            Gfx.text(ctx, line2, px + 6, py + 11, Theme.alpha(0xFFB8C7D9, 0.85f * alpha));
         }
-        Gfx.roundRect(ctx, px, py, pw, ph, 3, Theme.alpha(0xFF0A0E17, 0.82f * alpha));
-        Gfx.rect(ctx, px + 2, py + ph - 1, pw - 4, 1, Theme.alpha(col, 0.72f * alpha));
-        Gfx.text(ctx, top, px + (pw - topW) / 2, py + 2, Theme.alpha(focused ? 0xFFFFFFFF : col, alpha));
-        if (sub != null) {
-            Gfx.text(ctx, sub, px + (pw - subW) / 2, py + 11, Theme.alpha(0xFFD5E1EE, 0.85f * alpha));
+    }
+
+    private boolean overlapsLabel(int count, int x0, int y0, int x1, int y1) {
+        for (int i = 0; i < count; i++) {
+            if (x0 < labelBoxX1[i] + 3 && x1 + 3 > labelBoxX0[i]
+                    && y0 < labelBoxY1[i] + 2 && y1 + 2 > labelBoxY0[i]) {
+                return true;
+            }
         }
+        return false;
     }
 
     @Override
     public void renderOverlay(DrawContext ctx, MinecraftClient mc, float tickDelta) {
         if (!gateOk || mc.player == null) return;
-        CaveSpot[] arr = hotspots;
-        if (arr.length == 0 || (!showMarkers.get() && !showBeacon.get() && !showTracer.get())) return;
+        Target[] arr = activeTargets;
+        if (arr.length == 0) return;
+
+        String hlMode = highlightMode.get();
+        String trMode = tracerMode.get();
+        if ("Off".equals(hlMode) && "Off".equals(trMode) && !showLabels.get()) return;
 
         Camera camera = mc.gameRenderer.getCamera();
         Vec3d pos = camera.getCameraPos();
@@ -521,120 +1161,168 @@ public final class CaveAnalyzerModule extends HudModule implements HudOverlay {
         int h = mc.getWindow().getScaledHeight();
         double halfW = w * 0.5, halfH = h * 0.5;
         double tanHalf = Math.tan(Math.toRadians(mc.options.getFov().getValue()) * 0.5);
-        double invTanHalf = 1.0 / tanHalf;
-        double invTanHalfAspect = 1.0 / (tanHalf * (w / (double) h));
+        double invTanY = 1.0 / tanHalf;
+        double invTanX = 1.0 / (tanHalf * (w / (double) h));
 
-        int edgePad = 16;
-        int baseMs = markerSize.intValue();
-        double maxView = radius.get() * 18.0 + 24.0;
+        double originX = halfW;
+        double originY = tracerOrigin.is("Crosshair") ? halfH : (tracerOrigin.is("Top") ? 1.0 : h - 1.0);
+        boolean crosshairOrigin = tracerOrigin.is("Crosshair");
+
+        float lw = lineWidth.floatValue();
+        float bAlpha = boxAlpha.floatValue();
+        float tWidth = tracerWidth.floatValue();
+        float tAlphaBase = tracerAlpha.floatValue();
+        int trCap = maxTracers.intValue();
+        boolean doLabels = showLabels.get();
+        boolean doVert = verticalGuide.get();
         double playerY = mc.player.getY();
+        double maxView = radius.get() * 18.0 + 32.0;
+        int edgePad = 14;
 
-        // Fading vertical beacon pillar on the #1 best hotspot
-        if (showBeacon.get()) {
-            CaveSpot best = arr[0];
-            int steps = 8;
-            double pillarH = 26.0;
-            for (int i = 0; i < steps; i++) {
-                double y0 = best.wy + (pillarH / steps) * i;
-                double y1 = best.wy + (pillarH / steps) * (i + 1);
-                double[] p0 = projectPoint(best.wx, y0, best.wz, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanHalfAspect, invTanHalf, w, h);
-                double[] p1 = projectPoint(best.wx, y1, best.wz, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanHalfAspect, invTanHalf, w, h);
-                if (p0[2] <= NEAR || p1[2] <= NEAR) continue;
-                float t = 1.0f - (i / (float) steps);
-                float a = 0.78f * t * t;
-                if (a > 0.03f) {
-                    Gfx.smoothLine(ctx, p0[0], p0[1], p1[0], p1[1], Theme.alpha(best.color, a * 0.25f), 3.2f);
-                    Gfx.smoothLine(ctx, p0[0], p0[1], p1[0], p1[1], Theme.alpha(best.color, a), 1.4f);
-                }
-            }
-        }
-
+        int tracersDrawn = 0;
+        int labelsDrawn = 0;
         int focusedIdx = -1;
-        int focusedSx = 0, focusedSy = 0, focusedR = baseMs;
-        double focusedDistSq = 3025.0; // within ~55px of crosshair
+        int focusedSx = 0, focusedSy = 0;
+        double focusedDistSq = 2704.0; // within 52px of crosshair
 
         for (int i = 0; i < arr.length; i++) {
-            CaveSpot cs = arr[i];
-            double[] proj = projectPoint(cs.wx, cs.wy, cs.wz, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanHalfAspect, invTanHalf, w, h);
-            double dist = Math.sqrt((cs.wx - cx) * (cs.wx - cx) + (cs.wy - cy) * (cs.wy - cy) + (cs.wz - cz) * (cs.wz - cz));
-            float fade = (float) Math.max(0.35, Math.min(1.0, 1.0 - (dist / (maxView * 1.2))));
+            Target t = arr[i];
+            int color = colorOf(t.kind);
 
-            boolean behind = proj[2] <= NEAR;
+            double ddx = t.centerX - cx, ddy = t.centerY - cy, ddz = t.centerZ - cz;
+            double dist = Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
+            float distFade = (float) Math.max(0.32, Math.min(1.0, 1.0 - (dist / (maxView * 1.25))));
+            float kindWeight = t.kind == Kind.CAVERN ? 0.58f : (t.kind == Kind.NATURAL ? 0.50f : 1.0f);
+            float alpha = bAlpha * distFade * kindWeight;
+
+            // 1. 3D Highlight geometry
+            if (!"Off".equals(hlMode) && !"Brackets".equals(hlMode)) {
+                if (t.kind.isBaseSign() && t.hasCavern && highlightCaves.get()) {
+                    // Show soft surrounding cavern outline behind the sharper base-sign box
+                    drawBox3D(ctx, t.cx0, t.cy0, t.cz0, t.cx1, t.cy1, t.cz1,
+                            cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY,
+                            w, h, colorOf(Kind.CAVERN), bAlpha * distFade * 0.24f, Math.max(0.55f, lw * 0.6f), "Wireframe", false);
+                }
+                drawBox3D(ctx, t.bx0, t.by0, t.bz0, t.bx1, t.by1, t.bz1,
+                        cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY,
+                        w, h, color, alpha, lw, hlMode, t.kind == Kind.BASE || t.kind == Kind.STASH);
+            }
+
+            // 2. Vertical elevation hairline on primary base hit so surface-to-bedrock depth reads instantly
+            if (doVert && i == 0 && t.kind.isBaseSign()) {
+                double vx = t.coreX + 0.5;
+                double vz = t.coreZ + 0.5;
+                double bot = t.by0 - 12.0;
+                double top = t.by1 + 22.0;
+                clipAndLine(ctx, vx, bot, vz, vx, top, vz, cx, cy, cz, fx, fy, fz, rx, rz, ux, uy, uz, invTanX, invTanY,
+                        w, h, Theme.alpha(color, 0.35f * distFade), 1.0f);
+            }
+
+            // 3. Project target center for tracer, 2D brackets, focus check & labels
+            double pz = ddx * fx + ddy * fy + ddz * fz;
+            double px = ddx * rx + ddz * rz;
+            double py = ddx * ux + ddy * uy + ddz * uz;
+            boolean behind = pz <= NEAR;
+
             int sx, sy;
             if (behind) {
-                if (!showTracer.get() || i != 0) continue;
-                double len = Math.hypot(proj[0], proj[1]);
-                double ndcX = len < 1e-4 ? 0.0 : (proj[0] / len) * 2.0;
-                double ndcY = len < 1e-4 ? -1.0 : -(proj[1] / len) * 2.0;
-                sx = (int) Math.round((ndcX * 0.5 + 0.5) * w);
-                sy = (int) Math.round((ndcY * 0.5 + 0.5) * h);
+                double len = Math.hypot(px, py);
+                double nx = len < 1e-4 ? 0.0 : px / len;
+                double ny = len < 1e-4 ? -1.0 : -py / len;
+                sx = (int) Math.round((nx + 0.5) * w);
+                sy = (int) Math.round((ny + 0.5) * h);
             } else {
-                sx = (int) Math.round(proj[0]);
-                sy = (int) Math.round(proj[1]);
+                sx = (int) Math.round(((px / pz) * invTanX * 0.5 + 0.5) * w);
+                sy = (int) Math.round((-(py / pz) * invTanY * 0.5 + 0.5) * h);
             }
 
             boolean offscreen = behind || sx < edgePad || sx > w - edgePad || sy < edgePad || sy > h - edgePad;
+            boolean wantsTracer = switch (trMode) {
+                case "Base Signs" -> t.kind.isBaseSign();
+                case "Top Target" -> i == 0;
+                case "All Shown" -> true;
+                default -> false;
+            };
+
             if (offscreen) {
-                if (showTracer.get() && i == 0) {
+                if (wantsTracer && tracersDrawn < trCap) {
                     double dirX = sx - halfW, dirY = sy - halfH;
-                    double scaleX = dirX == 0 ? 1e9 : (halfW - edgePad) / Math.abs(dirX);
-                    double scaleY = dirY == 0 ? 1e9 : (halfH - edgePad) / Math.abs(dirY);
+                    double scaleX = Math.abs(dirX) < 1e-4 ? 1e9 : (halfW - edgePad) / Math.abs(dirX);
+                    double scaleY = Math.abs(dirY) < 1e-4 ? 1e9 : (halfH - edgePad) / Math.abs(dirY);
                     double scale = Math.min(scaleX, scaleY);
-                    int ex = (int) Math.round(halfW + dirX * scale);
-                    int ey = (int) Math.round(halfH + dirY * scale);
-                    Gfx.smoothLine(ctx, halfW, halfH, ex, ey, Theme.alpha(cs.color, 0.45f), 1.0f);
-                    Gfx.rect(ctx, ex - 2, ey - 2, 4, 4, Theme.alpha(0xFF000000, 0.65f));
-                    Gfx.rect(ctx, ex - 1, ey - 1, 2, 2, Theme.alpha(cs.color, 0.95f));
+                    double ex = halfW + dirX * scale;
+                    double ey = halfH + dirY * scale;
+                    double ulen = Math.hypot(dirX, dirY);
+                    double uxDir = ulen < 1e-4 ? 0.0 : dirX / ulen;
+                    double uyDir = ulen < 1e-4 ? -1.0 : dirY / ulen;
+
+                    Gfx.smoothLine(ctx, originX, originY, ex, ey, Theme.alpha(color, tAlphaBase * distFade * 0.65f), tWidth);
+                    drawOffscreenChevron(ctx, ex, ey, uxDir, uyDir, color, Math.min(1.0f, distFade * 0.95f));
+                    tracersDrawn++;
                 }
                 continue;
             }
 
             double screenDistSq = (sx - halfW) * (sx - halfW) + (sy - halfH) * (sy - halfH);
-            if (showTracer.get() && i == 0) {
-                float centerFade = (float) Math.max(0.22, Math.min(1.0, screenDistSq / 4200.0));
-                Gfx.smoothLine(ctx, halfW, halfH, sx, sy, Theme.alpha(cs.color, 0.52f * centerFade), 1.0f);
+            if (wantsTracer && tracersDrawn < trCap) {
+                float cFade = crosshairOrigin ? (float) Math.max(0.18, Math.min(1.0, screenDistSq / 3600.0)) : 1.0f;
+                Gfx.smoothLine(ctx, originX, originY, sx, sy, Theme.alpha(color, tAlphaBase * distFade * cFade), tWidth);
+                tracersDrawn++;
             }
 
-            if (!showMarkers.get()) continue;
-
-            double distFactor = Math.max(0.65, Math.min(1.25, 1.25 - (dist / (maxView * 0.95))));
-            int r = Math.max(3, (int) Math.round(baseMs * distFactor));
+            if ("Brackets".equals(hlMode)) {
+                int r = t.kind == Kind.CAVERN ? 5 : 6;
+                drawBrackets2D(ctx, sx, sy, r, color, Math.max(0.35f, alpha), false);
+            }
 
             if (screenDistSq < focusedDistSq) {
                 focusedDistSq = screenDistSq;
                 focusedIdx = i;
                 focusedSx = sx;
                 focusedSy = sy;
-                focusedR = r + 1;
             }
 
-            drawSharpBracket(ctx, sx, sy, r, cs.color, fade, false);
-            int yDiff = (int) Math.round(cs.wy - playerY);
-            String yTag = "Y" + (int) Math.floor(cs.wy) + (yDiff > 2 ? " +" + yDiff : (yDiff < -2 ? " " + yDiff : " ="));
-            drawPillTag(ctx, sx, sy, r, cs.type + " \u00B7 " + Math.round(dist) + "m", i == 0 ? yTag : null, cs.color, fade, false);
+            if (doLabels && labelsDrawn < MAX_LABELS_CACHE) {
+                String lbl = t.kind.isBaseSign()
+                        ? t.tag + " " + t.confidence + "% \u00B7 " + Math.round(dist) + "m"
+                        : t.tag + " \u00B7 " + Math.round(dist) + "m";
+                int pw = Gfx.width(lbl) + 10;
+                int ph = 12;
+                int lx0 = sx - pw / 2;
+                int ly0 = sy - ph - 6;
+                if (!overlapsLabel(labelsDrawn, lx0, ly0, lx0 + pw, ly0 + ph)) {
+                    labelBoxX0[labelsDrawn] = lx0;
+                    labelBoxY0[labelsDrawn] = ly0;
+                    labelBoxX1[labelsDrawn] = lx0 + pw;
+                    labelBoxY1[labelsDrawn] = ly0 + ph;
+                    labelsDrawn++;
+                    drawTag(ctx, sx, sy, lbl, null, color, Math.max(0.45f, distFade * kindWeight), false);
+                }
+            }
         }
 
-        // Draw crosshair-focused hotspot on top with full detail readout
-        if (focusedIdx >= 0) {
-            CaveSpot cs = arr[focusedIdx];
-            int yDiff = (int) Math.round(cs.wy - playerY);
+        // Crosshair-focused hit drawn cleanly on top with exact coords and sign breakdown
+        if (focusedIdx >= 0 && doLabels) {
+            Target t = arr[focusedIdx];
+            int color = colorOf(t.kind);
+            int yDiff = (int) Math.round(t.coreY - playerY);
             String yDelta = yDiff > 2 ? "+" + yDiff : (yDiff < -2 ? String.valueOf(yDiff) : "LVL");
-            String top = cs.type + " \u00B7 Y" + (int) Math.floor(cs.wy) + " (" + yDelta + ")";
-            drawSharpBracket(ctx, focusedSx, focusedSy, focusedR, cs.color, 1.0f, true);
-            drawPillTag(ctx, focusedSx, focusedSy, focusedR, top, cs.detail, cs.color, 1.0f, true);
+            String top = (t.kind.isBaseSign() ? (t.tag + " " + t.confidence + "%") : t.tag)
+                    + "  \u00B7  " + t.coreX + ", " + t.coreY + ", " + t.coreZ + " (" + yDelta + ")";
+            drawTag(ctx, focusedSx, focusedSy, top, t.detail, color, 1.0f, true);
         }
     }
 
     @Override
     protected int hudWidth(MinecraftClient mc) {
         if (!showHud.get()) return 0;
-        return !gateOk ? Gfx.width(Gate.MESSAGE) + 20 : cachedHudW;
+        return !gateOk ? Gfx.width(Gate.MESSAGE) + 20 : hudSnap.hudW;
     }
 
     @Override
     protected int hudHeight(MinecraftClient mc) {
         if (!showHud.get()) return 0;
-        return !gateOk ? 36 : cachedHudH;
+        return !gateOk ? 36 : hudSnap.hudH;
     }
 
     @Override
@@ -643,10 +1331,10 @@ public final class CaveAnalyzerModule extends HudModule implements HudOverlay {
         int h = hudHeight(mc);
         if (w <= 0 || h <= 0) return;
 
-        CaveSpot[] arr = hotspots;
-        int accentCol = arr.length > 0 ? arr[0].color : Theme.ELECTRIC;
+        HudSnapshot snap = hudSnap;
+        int accent = snap.rows.length > 0 ? colorOf(snap.rows[0].kind) : Theme.ELECTRIC;
 
-        Gfx.bubbleCard(ctx, x, y, w, h, 10, Theme.alpha(Theme.BG_SECOND, 0.88f), Theme.ELECTRIC);
+        Gfx.bubbleCard(ctx, x, y, w, h, 9, Theme.alpha(Theme.BG_SECOND, 0.88f), Theme.ELECTRIC);
         Gfx.text(ctx, "CAVE ANALYZER", x + 10, y + 7, Theme.ELECTRIC);
 
         if (!gateOk) {
@@ -655,51 +1343,48 @@ public final class CaveAnalyzerModule extends HudModule implements HudOverlay {
             return;
         }
 
-        // Open-air % pill badge on header right
-        String openBadge = openPercent + "% OPEN";
-        int bw = Gfx.width(openBadge) + 8;
-        Gfx.roundRect(ctx, x + w - bw - 10, y + 6, bw, 9, 4, Theme.alpha(accentCol, 0.18f));
-        Gfx.text(ctx, openBadge, x + w - bw - 6, y + 7, Theme.WHITE);
-
+        int pct = snap.totalChunks > 0 ? Math.min(100, (int) Math.round(snap.scannedChunks * 100.0 / snap.totalChunks)) : 0;
+        String status = (fullY.get() ? "S\u2192B " : "Y ") + pct + "%";
+        Gfx.textRight(ctx, status, x + w - 10, y + 7, Theme.alpha(0xFFB8C7D9, 0.85f));
         Gfx.rect(ctx, x + 10, y + 18, w - 20, 1, Theme.alpha(Theme.BORDER, 0.45f));
 
         int ly = y + 23;
-        if (arr.length == 0) {
-            Gfx.text(ctx, "Scanning caverns...", x + 10, ly, Theme.alpha(0xFFB8C7D9, 0.70f));
+        int shown = Math.min(hudRows.intValue(), snap.rows.length);
+        if (shown == 0) {
+            Gfx.text(ctx, pct < 100 ? "Scanning..." : "No targets found", x + 10, ly, Theme.alpha(0xFFB8C7D9, 0.68f));
             ly += 12;
         } else {
             double px = mc.player != null ? mc.player.getX() : 0;
             double pz = mc.player != null ? mc.player.getZ() : 0;
-            int shown = Math.min(4, arr.length);
             for (int i = 0; i < shown; i++) {
-                CaveSpot cs = arr[i];
-                String dir = BaseFinder.compass(cs.wx - px, cs.wz - pz) + " "
-                        + BaseFinder.fmtDist(Math.hypot(cs.wx - px, cs.wz - pz))
-                        + "  Y" + (int) Math.floor(cs.wy);
-                Gfx.roundRect(ctx, x + 10, ly + 2, 4, 5, 2, cs.color);
-                Gfx.text(ctx, cs.type, x + 18, ly, i == 0 ? Theme.WHITE : Theme.alpha(0xFFE6EDF5, 0.88f));
-                Gfx.textRight(ctx, dir, x + w - 10, ly, i == 0 ? cs.color : Theme.alpha(0xFFB8C7D9, 0.78f));
+                Target t = snap.rows[i];
+                int col = colorOf(t.kind);
+                String left = t.kind.isBaseSign() ? (t.tag + " " + t.confidence + "%") : t.tag;
+                String right = BaseFinder.compass(t.coreX - px, t.coreZ - pz) + " "
+                        + BaseFinder.fmtDist(Math.hypot(t.coreX - px, t.coreZ - pz))
+                        + "  Y" + t.coreY;
+                Gfx.rect(ctx, x + 10, ly + 1, 2, 7, col);
+                Gfx.text(ctx, left, x + 16, ly, i == 0 ? Theme.WHITE : Theme.alpha(0xFFE6EDF5, 0.88f));
+                Gfx.textRight(ctx, right, x + w - 10, ly, i == 0 ? col : Theme.alpha(0xFFB8C7D9, 0.78f));
                 ly += 12;
             }
         }
 
-        // Compact ore & hazard tally strip
-        Gfx.rect(ctx, x + 10, ly + 2, w - 20, 1, Theme.alpha(Theme.BORDER, 0.45f));
-        ly += 7;
+        // Compact footer counters
+        Gfx.rect(ctx, x + 10, ly + 1, w - 20, 1, Theme.alpha(Theme.BORDER, 0.42f));
+        ly += 6;
+        String statsLeft = "B:" + snap.baseCount + "  S:" + snap.signCount + "  C:" + snap.caveCount;
+        Gfx.text(ctx, statsLeft, x + 10, ly, Theme.alpha(0xFFB8C7D9, 0.78f));
+        Gfx.textRight(ctx, snap.avgOpenPct + "% open", x + w - 10, ly, Theme.alpha(0xFF2DD4BF, 0.88f));
 
-        Gfx.text(ctx, "Dia / Gld / Em", x + 10, ly, Theme.alpha(0xFFB8C7D9, 0.75f));
-        Gfx.textRight(ctx, totalDiamonds + " / " + totalGold + " / " + totalEmeralds, x + w - 10, ly, 0xFF4DEEEA);
-        ly += 12;
-
-        Gfx.text(ctx, "Spawners / Lava", x + 10, ly, Theme.alpha(0xFFB8C7D9, 0.75f));
-        Gfx.textRight(ctx, totalSpawners + " / " + totalLava, x + w - 10, ly, 0xFFFF7B54);
-
-        // Smooth scan progress bar along the bottom
+        // Slim scan progress rail along the bottom
         int barX = x + 10;
-        int barY = y + h - 7;
+        int barY = y + h - 5;
         int barW = w - 20;
-        Gfx.roundRect(ctx, barX, barY, barW, 2, 1, Theme.alpha(0xFFFFFFFF, 0.12f));
-        int fillW = Math.max(2, Math.round(barW * scanProgress));
-        Gfx.roundRect(ctx, barX, barY, fillW, 2, 1, accentCol);
+        float frac = snap.totalChunks > 0 ? Math.min(1.0f, snap.scannedChunks / (float) snap.totalChunks) : 0f;
+        Gfx.rect(ctx, barX, barY, barW, 1, Theme.alpha(0xFFFFFFFF, 0.12f));
+        if (frac > 0f) {
+            Gfx.rect(ctx, barX, barY, Math.max(2, Math.round(barW * frac)), 1, accent);
+        }
     }
 }
