@@ -51,6 +51,7 @@ public final class MusicHudModule extends Module implements HudOverlay {
     private final NumberSetting width = add(new NumberSetting("Width", 220, 170, 320, 5));
     private final BoolSetting showLyrics = add(new BoolSetting("Show lyrics", true));
     private final NumberSetting lyricsSize = add(new NumberSetting("Lyrics size", 1.0, 0.6, 2.0, 0.05));
+    private final NumberSetting lyricsThickness = add(new NumberSetting("Lyrics thickness", 0.0, 0.0, 2.0, 0.1));
     private final BoolSetting hideWhenPaused = add(new BoolSetting("Hide when idle", false));
 
     private static volatile String trackTitle = "Nothing playing";
@@ -352,33 +353,59 @@ public final class MusicHudModule extends Module implements HudOverlay {
         matrices.popMatrix();
     }
 
-    /** Draws lyric text scaled cleanly via Matrix3x2fStack. */
-    private static void lyricTextScaled(DrawContext ctx, String text, float x, float y, float scale, int color) {
+    /** Draws lyric text scaled via Matrix3x2fStack with adjustable horizontal thickness. */
+    private static void lyricTextScaled(DrawContext ctx, String text, float x, float y, float scale, float thickness, int color) {
+        int a = (color >>> 24) & 0xFF;
+        if (a == 0 || text.isEmpty()) return;
+
+        var tr = MinecraftClient.getInstance().textRenderer;
+        Text styledText = styled(text);
         var matrices = ctx.getMatrices();
         matrices.pushMatrix();
         matrices.translate(x, y);
         matrices.scale(scale, scale);
-        ctx.drawText(MinecraftClient.getInstance().textRenderer, styled(text), 0, 0, color, false);
+
+        ctx.drawText(tr, styledText, 0, 0, color, false);
+        if (thickness > 0.001f) {
+            // Keep opaque lines solid; soften overlapping passes on faded lines and shadows
+            int extraColor = (a >= 240)
+                    ? color
+                    : ((Math.max(1, Math.round(a * 0.55f)) << 24) | (color & 0x00FFFFFF));
+
+            float drawn = 0.0f;
+            while (drawn + 0.5f < thickness - 0.001f) {
+                matrices.translate(0.5f, 0.0f);
+                drawn += 0.5f;
+                ctx.drawText(tr, styledText, 0, 0, extraColor, false);
+            }
+            float rem = thickness - drawn;
+            if (rem > 0.001f) {
+                matrices.translate(rem, 0.0f);
+                ctx.drawText(tr, styledText, 0, 0, extraColor, false);
+            }
+        }
+
         matrices.popMatrix();
     }
 
-    /** Renders the floating karaoke-style line with a scale-accurate cyan left-to-right sweep. */
-    private static void drawKaraokeLine(DrawContext ctx, String text, int x, int y, float scale, float progress, float alpha) {
-        int scaledW = Math.round(lyricWidth(text) * scale);
+    /** Renders the floating karaoke-style line with a scale- and thickness-accurate cyan left-to-right sweep. */
+    private static void drawKaraokeLine(DrawContext ctx, String text, int x, int y, float scale, float thickness, float progress, float alpha) {
+        float unscaledW = lyricWidth(text) + thickness;
+        int scaledW = Math.round(unscaledW * scale);
         int fillW = Math.round(scaledW * Math.max(0f, Math.min(1f, progress)));
         int scissorH = Math.max(12, (int) Math.ceil(11f * scale));
         float shadowOff = Math.max(0.5f, scale);
 
         // Subtle dark drop shadow
-        lyricTextScaled(ctx, text, x + shadowOff, y + shadowOff, scale, Theme.alpha(0xFF000000, 0.55f * alpha));
+        lyricTextScaled(ctx, text, x + shadowOff, y + shadowOff, scale, thickness, Theme.alpha(0xFF000000, 0.55f * alpha));
 
         // Base un-sung white text
-        lyricTextScaled(ctx, text, x, y, scale, Theme.alpha(Theme.WHITE, alpha));
+        lyricTextScaled(ctx, text, x, y, scale, thickness, Theme.alpha(Theme.WHITE, alpha));
 
         // Sweeping cyan highlight clipped in unscaled screen coordinates
         if (fillW > 0) {
             ctx.enableScissor(x, y - 2, x + fillW, y + scissorH + 3);
-            lyricTextScaled(ctx, text, x, y, scale, Theme.alpha(Theme.ELECTRIC, alpha));
+            lyricTextScaled(ctx, text, x, y, scale, thickness, Theme.alpha(Theme.ELECTRIC, alpha));
             ctx.disableScissor();
         }
     }
@@ -414,6 +441,7 @@ public final class MusicHudModule extends Module implements HudOverlay {
         boolean lyrics = showLyrics.get();
         boolean floating = "Floating".equalsIgnoreCase(style.get());
         float lScale = Math.max(0.5f, lyricsSize.floatValue());
+        float lThick = Math.max(0.0f, lyricsThickness.floatValue());
 
         int classicLineH = Math.max(8, Math.round(13f * lScale));
         int classicGlyphH = Math.max(6, Math.round(9f * lScale));
@@ -482,9 +510,9 @@ public final class MusicHudModule extends Module implements HudOverlay {
         if (list.isEmpty()) {
             lastLyricIdx = -1;
             if (!floating) {
-                int emptyMaxW = Math.max(20, (int) Math.floor((w - pad * 2) / lScale));
+                int emptyMaxW = Math.max(20, (int) Math.floor((w - pad * 2) / lScale - lThick));
                 String msg = trimLyricToWidth(fetchingLyrics ? "Loading lyrics..." : "No synced lyrics", emptyMaxW);
-                lyricTextScaled(ctx, msg, x + pad, timeY + 19 + classicLineH, lScale, Theme.alpha(0xFFB8C7D9, 0.50f));
+                lyricTextScaled(ctx, msg, x + pad, timeY + 19 + classicLineH, lScale, lThick, Theme.alpha(0xFFB8C7D9, 0.50f));
             }
             return;
         }
@@ -514,7 +542,7 @@ public final class MusicHudModule extends Module implements HudOverlay {
             int lineSpacing = Math.max(9, Math.round(15f * lScale));
             int screenRemain = Math.max(120, mc.getWindow().getScaledWidth() - x - 12);
             int maxScreenLyricW = Math.min(screenRemain, Math.max(w + 60, Math.round(260 * Math.max(1.0f, lScale * 0.85f))));
-            int maxUnscaledW = Math.max(20, (int) Math.floor(maxScreenLyricW / lScale));
+            int maxUnscaledW = Math.max(20, (int) Math.floor(maxScreenLyricW / lScale - lThick));
             float shadowOff = Math.max(0.5f, lScale);
 
             int[] offsets = {-1, 0, 1, 2, 3, 4, 5};
@@ -528,16 +556,16 @@ public final class MusicHudModule extends Module implements HudOverlay {
                 float a = alphas[k];
 
                 if (offsets[k] == 0) {
-                    drawKaraokeLine(ctx, text, x + 2, rowY - 1, lScale, karaokeProg, a);
+                    drawKaraokeLine(ctx, text, x + 2, rowY - 1, lScale, lThick, karaokeProg, a);
                 } else {
-                    lyricTextScaled(ctx, text, x + 2 + shadowOff, rowY + shadowOff, lScale, Theme.alpha(0xFF000000, 0.45f * a));
-                    lyricTextScaled(ctx, text, x + 2, rowY, lScale, Theme.alpha(Theme.SILVER, a));
+                    lyricTextScaled(ctx, text, x + 2 + shadowOff, rowY + shadowOff, lScale, lThick, Theme.alpha(0xFF000000, 0.45f * a));
+                    lyricTextScaled(ctx, text, x + 2, rowY, lScale, lThick, Theme.alpha(Theme.SILVER, a));
                 }
             }
         } else {
             // 3B. Classic mode (3 lines inside the auto-sized card)
             int ly = timeY + 19;
-            int maxUnscaledW = Math.max(20, (int) Math.floor((w - pad * 2) / lScale));
+            int maxUnscaledW = Math.max(20, (int) Math.floor((w - pad * 2) / lScale - lThick));
             String prev = idx > 0 ? list.get(idx - 1).text : "";
             String curr = list.get(idx).text;
             String next = idx + 1 < list.size() ? list.get(idx + 1).text : "";
@@ -546,9 +574,9 @@ public final class MusicHudModule extends Module implements HudOverlay {
             int mainAlpha = Math.max(30, Math.round(255 * ease));
             int nextAlpha = Math.max(20, Math.round(105 * (0.4f + 0.6f * ease)));
 
-            lyricTextScaled(ctx, trimLyricToWidth(prev, maxUnscaledW), x + pad, ly + slideOffset, lScale, (prevAlpha << 24) | 0xB8C7D9);
-            lyricTextScaled(ctx, trimLyricToWidth(curr, maxUnscaledW), x + pad, ly + classicLineH + slideOffset, lScale, (mainAlpha << 24) | 0xFFFFFF);
-            lyricTextScaled(ctx, trimLyricToWidth(next, maxUnscaledW), x + pad, ly + classicLineH * 2 + slideOffset, lScale, (nextAlpha << 24) | 0xB8C7D9);
+            lyricTextScaled(ctx, trimLyricToWidth(prev, maxUnscaledW), x + pad, ly + slideOffset, lScale, lThick, (prevAlpha << 24) | 0xB8C7D9);
+            lyricTextScaled(ctx, trimLyricToWidth(curr, maxUnscaledW), x + pad, ly + classicLineH + slideOffset, lScale, lThick, (mainAlpha << 24) | 0xFFFFFF);
+            lyricTextScaled(ctx, trimLyricToWidth(next, maxUnscaledW), x + pad, ly + classicLineH * 2 + slideOffset, lScale, lThick, (nextAlpha << 24) | 0xB8C7D9);
         }
     }
 }
