@@ -20,20 +20,21 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 
-/** Sleek, camera-locked Storage ESP with edge-clamped tracers, corner brackets, and smart pill labels. */
+/** High-FPS, polished Storage ESP with depth-scaled corner brackets, crosshair focus, and sleek HUD card. */
 public final class StorageFinderModule extends HudModule implements HudOverlay {
     private static final double NEAR = 0.15;
 
     private final BoolSetting showHud = add(new BoolSetting("Show in HUD", true));
     private final NumberSetting radius = add(new NumberSetting("Radius (chunks)", 6, 1, 12, 1));
     private final NumberSetting maxDistance = add(new NumberSetting("Render distance", 192, 16, 256, 8));
-    private final NumberSetting maxDrawn = add(new NumberSetting("Max drawn", 100, 10, 400, 10));
+    private final NumberSetting maxDrawn = add(new NumberSetting("Max drawn", 64, 10, 250, 8));
+    private final NumberSetting maxTracers = add(new NumberSetting("Max tracers", 20, 0, 80, 2));
     private final NumberSetting maxEntries = add(new NumberSetting("HUD entries", 5, 0, 10, 1));
     private final BoolSetting tracers = add(new BoolSetting("Tracers", true));
     private final NumberSetting tracerWidth = add(new NumberSetting("Tracer width", 1, 1, 3, 1));
     private final BoolSetting showLabels = add(new BoolSetting("Show labels", true));
-    private final NumberSetting labelDist = add(new NumberSetting("Label distance", 24, 8, 64, 4));
-    private final NumberSetting markerSize = add(new NumberSetting("Marker size", 5, 3, 10, 1));
+    private final NumberSetting labelDist = add(new NumberSetting("Label distance", 28, 8, 64, 4));
+    private final NumberSetting markerSize = add(new NumberSetting("Marker size", 6, 3, 10, 1));
 
     private final TypeCfg chests   = new TypeCfg("Chests",              true,  0xFFAA00);
     private final TypeCfg barrels  = new TypeCfg("Trapped / Barrels",   true,  0xAA6E3C);
@@ -52,14 +53,14 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         }
     }
 
-    private record CachedSpot(StorageScanner.Spot spot, double cx, double cy, double cz, double dist, String shortLabel, String dir, String coords, int argb) {}
+    private record CachedSpot(double cx, double cy, double cz, double dist, String shortLabel, String dir, String coords, int argb) {}
     private record HudCount(String label, int count, int rgb) {}
 
     private volatile CachedSpot[] renderArr = new CachedSpot[0];
     private volatile List<HudCount> countCache = List.of();
     private volatile List<CachedSpot> hudEntryCache = List.of();
-    private volatile int cachedHudW = 120;
-    private volatile int cachedHudH = 28;
+    private volatile int cachedHudW = 130;
+    private volatile int cachedHudH = 30;
     private volatile boolean gateOk = false;
 
     private int lastChunkX = Integer.MIN_VALUE;
@@ -68,8 +69,8 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
     private int tickCounter;
 
     public StorageFinderModule() {
-        super("Storage ESP", "Sleek camera-locked storage ESP with edge-clamped tracers and rounded corner brackets.",
-                Category.BASE_FINDING, false, "Top Right", 4, 180);
+        super("Storage ESP", "High-FPS, sleek storage ESP with depth-scaled brackets, focus highlight, and clean tracers.",
+                Category.BASE_FINDING, false, "Top Right", 8, 180);
     }
 
     private TypeCfg cfgFor(StorageScanner.Kind k) {
@@ -108,7 +109,7 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
 
         double px = mc.player.getX(), py = mc.player.getY(), pz = mc.player.getZ();
         double movedSq = Double.isNaN(lastSortX) ? 999.0 : sq(px - lastSortX) + sq(py - lastSortY) + sq(pz - lastSortZ);
-        if (scanned || movedSq > 16.0) {
+        if (scanned || movedSq > 36.0) {
             lastSortX = px;
             lastSortY = py;
             lastSortZ = pz;
@@ -121,8 +122,8 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         double maxD = maxDistance.get();
         double maxDSq = maxD * maxD;
 
-        List<StorageScanner.Spot> filtered = new ArrayList<>(raw.size());
-        for (int i = 0; i < raw.size(); i++) {
+        List<StorageScanner.Spot> filtered = new ArrayList<>(Math.min(raw.size(), 512));
+        for (int i = 0, n = raw.size(); i < n; i++) {
             StorageScanner.Spot s = raw.get(i);
             if (!cfgFor(s.kind()).enabled.get()) continue;
             if (sq(s.x() + 0.5 - px) + sq(s.y() + 0.5 - py) + sq(s.z() + 0.5 - pz) <= maxDSq) {
@@ -151,7 +152,7 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             String shortLabel = s.kind().label.split(" ")[0];
             String dir = BaseFinder.compass(dx, dz) + " " + BaseFinder.fmtDist(Math.sqrt(dx * dx + dz * dz));
             String coords = s.x() + ", " + s.y() + ", " + s.z();
-            CachedSpot cs = new CachedSpot(s, sx, sy, sz, d, shortLabel, dir, coords, argb);
+            CachedSpot cs = new CachedSpot(sx, sy, sz, d, shortLabel, dir, coords, argb);
             if (i < maxRender) nextRender[i] = cs;
             if (i < maxHud) nextHud.add(cs);
         }
@@ -166,18 +167,18 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             }
         }
 
-        int w = Gfx.width("STORAGE ESP") + 32;
+        int w = Gfx.width("STORAGE ESP") + 38;
         int rows = 0;
         if (nextCounts.isEmpty()) {
-            w = Math.max(w, Gfx.width("No storage nearby") + 20);
+            w = Math.max(w, Gfx.width("No storage nearby") + 24);
             rows = 1;
         } else {
             for (HudCount hc : nextCounts) {
-                w = Math.max(w, 12 + Gfx.width(hc.label) + 14 + Gfx.width(String.valueOf(hc.count)) + 14);
+                w = Math.max(w, 16 + Gfx.width(hc.label) + 16 + Gfx.width(String.valueOf(hc.count)) + 16);
                 rows++;
             }
             for (CachedSpot cs : nextHud) {
-                w = Math.max(w, 12 + Gfx.width(cs.shortLabel + "  " + cs.dir + "  " + cs.coords) + 14);
+                w = Math.max(w, 16 + Gfx.width(cs.shortLabel + "  " + cs.dir + "  " + cs.coords) + 16);
                 rows++;
             }
         }
@@ -186,38 +187,64 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         countCache = nextCounts;
         hudEntryCache = nextHud;
         cachedHudW = w;
-        cachedHudH = 22 + rows * 12 + (nextHud.isEmpty() || nextCounts.isEmpty() ? 4 : 10);
+        cachedHudH = 26 + rows * 12 + (nextHud.isEmpty() || nextCounts.isEmpty() ? 4 : 11);
     }
 
-    /** Draws sleek L-shaped corner brackets with a subtle translucent interior fill. */
-    private static void drawCornerBox(DrawContext ctx, int sx, int sy, int r, int col, float alpha) {
-        int len = Math.max(2, r / 2 + 1);
-        int fill = Theme.alpha(col, 0.14f * alpha);
-        int stroke = Theme.alpha(col, alpha);
-        int shadow = Theme.alpha(0xFF000000, 0.35f * alpha);
-
-        // Soft interior fill
-        Gfx.roundRect(ctx, sx - r, sy - r, r * 2, r * 2, Math.min(3, r / 2), fill);
-
-        // Subtle dark outer halo on corners for readability against bright blocks
+    /** Crisp two-tone L-shaped corner brackets with subtle dark drop-shadow and center reticle dot. */
+    private static void drawSharpBracket(DrawContext ctx, int sx, int sy, int r, int col, float alpha, boolean focused) {
+        int len = Math.max(2, (r >> 1) + 1);
         int x1 = sx - r, y1 = sy - r, x2 = sx + r, y2 = sy + r;
-        // Top-Left
-        Gfx.rect(ctx, x1, y1, len, 1, shadow);
-        Gfx.rect(ctx, x1, y1, 1, len, shadow);
+        int stroke = Theme.alpha(focused ? 0xFFFFFFFF : col, alpha);
+        int outer = Theme.alpha(col, (focused ? 0.95f : 0.40f) * alpha);
+        int shadow = Theme.alpha(0xFF000000, 0.55f * alpha);
+
+        // Focused target gets a soft translucent accent frame behind it
+        if (focused) {
+            Gfx.rect(ctx, x1, y1, r * 2, r * 2, Theme.alpha(col, 0.16f * alpha));
+            Gfx.border(ctx, x1 - 1, y1 - 1, r * 2 + 2, r * 2 + 2, outer);
+        }
+
+        // Top-Left (shadow + crisp stroke)
+        Gfx.rect(ctx, x1 - 1, y1 - 1, len + 2, 1, shadow);
+        Gfx.rect(ctx, x1 - 1, y1 - 1, 1, len + 2, shadow);
         Gfx.rect(ctx, x1, y1, len, 1, stroke);
         Gfx.rect(ctx, x1, y1, 1, len, stroke);
+
         // Top-Right
+        Gfx.rect(ctx, x2 - len - 1, y1 - 1, len + 2, 1, shadow);
+        Gfx.rect(ctx, x2, y1 - 1, 1, len + 2, shadow);
         Gfx.rect(ctx, x2 - len, y1, len, 1, stroke);
         Gfx.rect(ctx, x2 - 1, y1, 1, len, stroke);
+
         // Bottom-Left
+        Gfx.rect(ctx, x1 - 1, y2, len + 2, 1, shadow);
+        Gfx.rect(ctx, x1 - 1, y2 - len - 1, 1, len + 2, shadow);
         Gfx.rect(ctx, x1, y2 - 1, len, 1, stroke);
         Gfx.rect(ctx, x1, y2 - len, 1, len, stroke);
+
         // Bottom-Right
+        Gfx.rect(ctx, x2 - len - 1, y2, len + 2, 1, shadow);
+        Gfx.rect(ctx, x2, y2 - len - 1, 1, len + 2, shadow);
         Gfx.rect(ctx, x2 - len, y2 - 1, len, 1, stroke);
         Gfx.rect(ctx, x2 - 1, y2 - len, 1, len, stroke);
 
-        // Tiny center dot
-        Gfx.rect(ctx, sx, sy, 1, 1, Theme.alpha(0xFFFFFFFF, 0.75f * alpha));
+        // Tiny crisp center dot
+        Gfx.rect(ctx, sx, sy, 1, 1, Theme.alpha(0xFFFFFFFF, (focused ? 1.0f : 0.72f) * alpha));
+    }
+
+    private static void drawPillLabel(DrawContext ctx, int sx, int sy, int r, String txt, int col, float alpha, boolean focused) {
+        int tw = Gfx.width(txt);
+        int pw = tw + 8;
+        int ph = 11;
+        int px = sx - pw / 2;
+        int py = sy - r - ph - 3;
+
+        if (focused) {
+            Gfx.roundRect(ctx, px - 1, py - 1, pw + 2, ph + 2, 4, Theme.alpha(col, 0.45f * alpha));
+        }
+        Gfx.roundRect(ctx, px, py, pw, ph, 3, Theme.alpha(0xFF0A0E17, 0.80f * alpha));
+        Gfx.rect(ctx, px + 2, py + ph - 1, pw - 4, 1, Theme.alpha(col, 0.65f * alpha));
+        Gfx.text(ctx, txt, px + 4, py + 2, Theme.alpha(focused ? 0xFFFFFFFF : col, alpha));
     }
 
     @Override
@@ -235,7 +262,6 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         double sinY = Math.sin(yaw), cosY = Math.cos(yaw);
         double sinP = Math.sin(pitch), cosP = Math.cos(pitch);
 
-        // Orthonormal camera basis (Forward, Right, Up)
         double fx = -sinY * cosP;
         double fy = -sinP;
         double fz = cosY * cosP;
@@ -252,18 +278,24 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         double halfW = w * 0.5;
         double halfH = h * 0.5;
         double maxD = maxDistance.get();
+        double invFadeDist = 1.0 / (maxD * 1.1);
         double tanHalf = Math.tan(Math.toRadians(mc.options.getFov().getValue()) * 0.5);
         double invTanHalf = 1.0 / tanHalf;
         double invTanHalfAspect = 1.0 / (tanHalf * (w / (double) h));
 
         boolean doTracers = tracers.get();
+        int tracerCap = maxTracers.intValue();
         float tWidth = tracerWidth.get().floatValue();
         boolean labels = showLabels.get();
-        double lblD = labelDist.get();
-        int ms = markerSize.intValue();
-        int edgePad = 12;
+        double lblDSq = sq(labelDist.get());
+        int baseMs = markerSize.intValue();
+        int edgePad = 14;
 
-        // Track how many labels we've drawn to prevent giant unreadable overlapping walls of text
+        // Track whichever on-screen chest is closest to the crosshair for focus highlighting
+        int focusedIdx = -1;
+        int focusedSx = 0, focusedSy = 0, focusedR = baseMs;
+        double focusedDistSq = 2500.0; // within ~50px of crosshair
+
         int labelsDrawn = 0;
 
         for (int i = 0; i < arr.length; i++) {
@@ -277,12 +309,12 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             double py = dx * ux + dy * uy + dz * uz;
 
             boolean behind = pz <= NEAR;
-            double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-            float fade = (float) Math.max(0.28, Math.min(1.0, 1.0 - (dist / (maxD * 1.1))));
+            double distSq = dx * dx + dy * dy + dz * dz;
+            float fade = (float) Math.max(0.30, Math.min(1.0, 1.0 - (cs.dist * invFadeDist)));
 
             double ndcX, ndcY;
             if (behind) {
-                // Flip & project onto the outer screen edge so tracers never vanish when turning away
+                if (!doTracers || i >= tracerCap || i >= 8) continue;
                 double len = Math.hypot(px, py);
                 if (len < 1e-4) {
                     ndcX = 0.0;
@@ -302,54 +334,68 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             boolean offscreen = behind || sx < edgePad || sx > w - edgePad || sy < edgePad || sy > h - edgePad;
 
             if (offscreen) {
-                // Clamp edge-indicator position cleanly along viewport border
-                double dirX = sx - halfW;
-                double dirY = sy - halfH;
-                double scaleX = dirX == 0 ? 1e9 : (halfW - edgePad) / Math.abs(dirX);
-                double scaleY = dirY == 0 ? 1e9 : (halfH - edgePad) / Math.abs(dirY);
-                double scale = Math.min(scaleX, scaleY);
-                int ex = (int) Math.round(halfW + dirX * scale);
-                int ey = (int) Math.round(halfH + dirY * scale);
+                if (doTracers && i < tracerCap && i < 8) {
+                    double dirX = sx - halfW;
+                    double dirY = sy - halfH;
+                    double scaleX = dirX == 0 ? 1e9 : (halfW - edgePad) / Math.abs(dirX);
+                    double scaleY = dirY == 0 ? 1e9 : (halfH - edgePad) / Math.abs(dirY);
+                    double scale = Math.min(scaleX, scaleY);
+                    int ex = (int) Math.round(halfW + dirX * scale);
+                    int ey = (int) Math.round(halfH + dirY * scale);
 
-                // Draw clean off-screen tracer only for the closest 12 targets to avoid clutter
-                if (doTracers && i < 12) {
-                    Gfx.smoothLine(ctx, halfW, halfH, ex, ey, Theme.alpha(cs.argb, fade * 0.42f), tWidth);
-                    Gfx.roundRect(ctx, ex - 2, ey - 2, 4, 4, 2, Theme.alpha(cs.argb, fade * 0.85f));
+                    Gfx.smoothLine(ctx, halfW, halfH, ex, ey, Theme.alpha(cs.argb, fade * 0.36f), tWidth);
+                    Gfx.rect(ctx, ex - 2, ey - 2, 4, 4, Theme.alpha(0xFF000000, fade * 0.55f));
+                    Gfx.rect(ctx, ex - 1, ey - 1, 2, 2, Theme.alpha(cs.argb, fade * 0.95f));
                 }
                 continue;
             }
 
-            // On-screen tracer with crosshair fade so the center stays clean
-            double screenDist = Math.hypot(sx - halfW, sy - halfH);
-            float centerFade = (float) Math.max(0.25, Math.min(1.0, screenDist / 60.0));
-            if (doTracers) {
-                Gfx.smoothLine(ctx, halfW, halfH, sx, sy, Theme.alpha(cs.argb, fade * 0.55f * centerFade), tWidth);
+            // Depth-scaled bracket size so close chests pop and distant ones stay clean
+            double distFactor = Math.max(0.55, Math.min(1.25, 1.25 - (cs.dist / (maxD * 0.85))));
+            int r = Math.max(3, (int) Math.round(baseMs * distFactor));
+
+            double screenDistSq = sq(sx - halfW) + sq(sy - halfH);
+            if (screenDistSq < focusedDistSq) {
+                focusedDistSq = screenDistSq;
+                focusedIdx = i;
+                focusedSx = sx;
+                focusedSy = sy;
+                focusedR = r + 1;
             }
 
-            // Sleek corner-bracket box
-            drawCornerBox(ctx, sx, sy, ms, cs.argb, fade);
+            if (doTracers && i < tracerCap) {
+                float centerFade = (float) Math.max(0.22, Math.min(1.0, screenDistSq / 4200.0));
+                Gfx.smoothLine(ctx, halfW, halfH, sx, sy, Theme.alpha(cs.argb, fade * 0.48f * centerFade), tWidth);
+            }
 
-            // Clean pill label (only for nearest 8 blocks or blocks close to crosshair to prevent clutter)
-            if (labels && dist <= lblD && (labelsDrawn < 8 || screenDist < 55.0)) {
-                String txt = cs.shortLabel + " " + Math.round(dist) + "m";
-                int tw = Gfx.width(txt);
-                int lx = sx - tw / 2;
-                int ly = sy - ms - 12;
-                Gfx.roundRect(ctx, lx - 3, ly - 1, tw + 6, 10, 3, Theme.alpha(0xFF0A0E17, 0.72f * fade));
-                Gfx.text(ctx, txt, lx, ly, Theme.alpha(cs.argb, fade));
+            drawSharpBracket(ctx, sx, sy, r, cs.argb, fade, false);
+
+            if (labels && distSq <= lblDSq && labelsDrawn < 5) {
+                String txt = cs.shortLabel + " " + Math.round(cs.dist) + "m";
+                drawPillLabel(ctx, sx, sy, r, txt, cs.argb, fade, false);
                 labelsDrawn++;
+            }
+        }
+
+        // Draw the crosshair-focused target on top with a bright highlight and label
+        if (focusedIdx >= 0) {
+            CachedSpot cs = arr[focusedIdx];
+            drawSharpBracket(ctx, focusedSx, focusedSy, focusedR, cs.argb, 1.0f, true);
+            if (labels) {
+                String txt = cs.shortLabel + " \u00B7 " + Math.round(cs.dist) + "m";
+                drawPillLabel(ctx, focusedSx, focusedSy, focusedR, txt, cs.argb, 1.0f, true);
             }
         }
     }
 
     @Override protected int hudWidth(MinecraftClient mc) {
         if (!showHud.get()) return 0;
-        return !gateOk ? Gfx.width(Gate.MESSAGE) + 16 : cachedHudW;
+        return !gateOk ? Gfx.width(Gate.MESSAGE) + 20 : cachedHudW;
     }
 
     @Override protected int hudHeight(MinecraftClient mc) {
         if (!showHud.get()) return 0;
-        return !gateOk ? 32 : cachedHudH;
+        return !gateOk ? 34 : cachedHudH;
     }
 
     @Override protected void drawHud(DrawContext ctx, MinecraftClient mc, int x, int y) {
@@ -357,35 +403,42 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         int h = hudHeight(mc);
         if (w <= 0 || h <= 0) return;
 
-        Gfx.bubbleCard(ctx, x, y, w, h, 10, Theme.alpha(Theme.BG_SECOND, 0.84f), Theme.ELECTRIC);
+        Gfx.bubbleCard(ctx, x, y, w, h, 10, Theme.alpha(Theme.BG_SECOND, 0.88f), Theme.ELECTRIC);
         Gfx.text(ctx, "STORAGE ESP", x + 10, y + 7, Theme.ELECTRIC);
 
         List<HudCount> counts = countCache;
         int total = 0;
         for (HudCount hc : counts) total += hc.count;
-        if (gateOk && total > 0) Gfx.textRight(ctx, String.valueOf(total), x + w - 10, y + 7, Theme.alpha(0xFFB8C7D9, 0.85f));
+        if (gateOk && total > 0) {
+            String totalTxt = String.valueOf(total);
+            int tw = Gfx.width(totalTxt);
+            Gfx.roundRect(ctx, x + w - tw - 16, y + 6, tw + 8, 9, 4, Theme.alpha(Theme.ELECTRIC, 0.18f));
+            Gfx.text(ctx, totalTxt, x + w - tw - 12, y + 7, Theme.WHITE);
+        }
 
-        int ly = y + 21;
+        // Subtle header divider
+        Gfx.rect(ctx, x + 10, y + 18, w - 20, 1, Theme.alpha(Theme.BORDER, 0.45f));
+
+        int ly = y + 23;
         if (!gateOk) { Gfx.text(ctx, Gate.MESSAGE, x + 10, ly, Theme.alpha(0xFFB8C7D9, 0.85f)); return; }
         if (counts.isEmpty()) { Gfx.text(ctx, "No storage nearby", x + 10, ly, Theme.alpha(0xFFB8C7D9, 0.65f)); return; }
 
         for (HudCount hc : counts) {
             int dotCol = 0xFF000000 | hc.rgb;
-            Gfx.roundRect(ctx, x + 10, ly + 2, 4, 4, 2, dotCol);
-            Gfx.text(ctx, hc.label, x + 18, ly, Theme.WHITE);
+            Gfx.roundRect(ctx, x + 10, ly + 2, 5, 5, 2, dotCol);
+            Gfx.text(ctx, hc.label, x + 19, ly, Theme.alpha(0xFFFFFFFF, 0.94f));
             Gfx.textRight(ctx, String.valueOf(hc.count), x + w - 10, ly, dotCol);
             ly += 12;
         }
 
         List<CachedSpot> entries = hudEntryCache;
         if (!entries.isEmpty()) {
-            Gfx.rect(ctx, x + 10, ly + 2, w - 20, 1, Theme.alpha(Theme.BORDER, 0.55f));
+            Gfx.rect(ctx, x + 10, ly + 2, w - 20, 1, Theme.alpha(Theme.BORDER, 0.45f));
             ly += 7;
             for (CachedSpot cs : entries) {
-                int dotCol = cs.argb;
-                Gfx.roundRect(ctx, x + 10, ly + 2, 3, 3, 1, dotCol);
-                Gfx.text(ctx, cs.shortLabel + "  " + cs.dir, x + 16, ly, Theme.alpha(0xFFFFFFFF, 0.92f));
-                Gfx.textRight(ctx, cs.coords, x + w - 10, ly, Theme.alpha(0xFFB8C7D9, 0.65f));
+                Gfx.roundRect(ctx, x + 10, ly + 2, 3, 5, 1, cs.argb);
+                Gfx.text(ctx, cs.shortLabel + "  " + cs.dir, x + 17, ly, Theme.alpha(0xFFFFFFFF, 0.90f));
+                Gfx.textRight(ctx, cs.coords, x + w - 10, ly, Theme.alpha(0xFFB8C7D9, 0.62f));
                 ly += 12;
             }
         }
