@@ -31,7 +31,6 @@ import net.minecraft.world.chunk.WorldChunk;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
@@ -325,13 +324,7 @@ public final class CaveAnalyzerModule extends HudModule implements HudOverlay {
     }
 
     private void evictOutOfRange(int centerX, int centerZ, int maxR) {
-        Iterator> it = cache.entrySet().iterator();
-        while (it.hasNext()) {
-            ChunkScan cs = it.next().getValue();
-            if (Math.abs(cs.cx - centerX) > maxR || Math.abs(cs.cz - centerZ) > maxR) {
-                it.remove();
-            }
-        }
+        cache.values().removeIf(cs -> Math.abs(cs.cx - centerX) > maxR || Math.abs(cs.cz - centerZ) > maxR);
     }
 
     private ChunkScan scanChunk(WorldChunk chunk, long nowMs) {
