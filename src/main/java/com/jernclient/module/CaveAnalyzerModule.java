@@ -790,13 +790,13 @@ public final class CaveAnalyzerModule extends HudModule implements HudOverlay {
             // Choose tight bounding box: sign cluster for base signs, densest cave band for caverns
             double bx0, by0, bz0, bx1, by1, bz1;
             if (kind.isBaseSign() && s.hasSignBox) {
-                double pad = (s.sMaxX - s.sMinX <= 1 && s.sMaxZ - s.sMinZ <= 1) ? 0.85 : 0.65;
-                bx0 = s.sMinX - pad;
-                by0 = s.sMinY - 0.35;
-                bz0 = s.sMinZ - pad;
-                bx1 = s.sMaxX + 1.0 + pad;
-                by1 = s.sMaxY + 1.0 + 0.35;
-                bz1 = s.sMaxZ + 1.0 + pad;
+                double pad = (s.signMaxX - s.signMinX <= 1 && s.signMaxZ - s.signMinZ <= 1) ? 0.85 : 0.65;
+                bx0 = s.signMinX - pad;
+                by0 = s.signMinY - 0.35;
+                bz0 = s.signMinZ - pad;
+                bx1 = s.signMaxX + 1.0 + pad;
+                by1 = s.signMaxY + 1.0 + 0.35;
+                bz1 = s.signMaxZ + 1.0 + pad;
                 // Cap runaway single-chunk spread to keep boxes focused around the core if needed
                 if (by1 - by0 > 28) {
                     by0 = Math.max(by0, s.coreY - 12);
@@ -808,6 +808,7 @@ public final class CaveAnalyzerModule extends HudModule implements HudOverlay {
                 bz0 = s.cavMinZ;
                 bx1 = s.cavMaxX;
                 by1 = s.cavMaxY;
+                bz1 = s.cavMaxZ;
             }
 
             StringBuilder det = new StringBuilder();
@@ -1168,10 +1169,10 @@ public final class CaveAnalyzerModule extends HudModule implements HudOverlay {
         double originY = tracerOrigin.is("Crosshair") ? halfH : (tracerOrigin.is("Top") ? 1.0 : h - 1.0);
         boolean crosshairOrigin = tracerOrigin.is("Crosshair");
 
-        float lw = lineWidth.floatValue();
-        float bAlpha = boxAlpha.floatValue();
-        float tWidth = tracerWidth.floatValue();
-        float tAlphaBase = tracerAlpha.floatValue();
+        float lw = lineWidth.get().floatValue();
+        float bAlpha = boxAlpha.get().floatValue();
+        float tWidth = tracerWidth.get().floatValue();
+        float tAlphaBase = tracerAlpha.get().floatValue();
         int trCap = maxTracers.intValue();
         boolean doLabels = showLabels.get();
         boolean doVert = verticalGuide.get();
