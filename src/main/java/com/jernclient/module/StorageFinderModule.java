@@ -13,16 +13,16 @@ import com.jernclient.setting.ColorSetting;
 import com.jernclient.setting.NumberSetting;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
-import net.minecraft.entity.Entity;
+import net.minecraft.client.render.Camera;
 import net.minecraft.util.math.Vec3d;
 
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 
-/** Zero-lag Storage ESP: zero allocations per frame, chunk-gated scanning, smooth rotated tracers. */
+/** Zero-lag Storage ESP: camera-locked projection, clean distance-faded tracers, and chunk-gated scanning. */
 public final class StorageFinderModule extends HudModule implements HudOverlay {
-    private static final double NEAR = 0.08;
+    private static final double NEAR = 0.15;
 
     private final BoolSetting showHud = add(new BoolSetting("Show in HUD", true));
     private final NumberSetting radius = add(new NumberSetting("Radius (chunks)", 6, 1, 12, 1));
@@ -68,7 +68,7 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
     private int tickCounter;
 
     public StorageFinderModule() {
-        super("Storage ESP", "Zero-lag storage ESP with inline projection and smooth tracers.",
+        super("Storage ESP", "Camera-locked storage ESP with clean projection and smooth distance-faded tracers.",
                 Category.BASE_FINDING, false, "Top Right", 4, 180);
     }
 
@@ -195,25 +195,36 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         CachedSpot[] arr = renderArr;
         if (arr.length == 0) return;
 
-        Entity cam = mc.getCameraEntity();
-        if (cam == null) return;
-
-        Vec3d pos = cam.getCameraPosVec(tickDelta);
+        // Use the actual rendering Camera so third-person never drifts
+        Camera camera = mc.gameRenderer.getCamera();
+        Vec3d pos = camera.getPos();
         double cx = pos.x, cy = pos.y, cz = pos.z;
 
-        double yaw = Math.toRadians(cam.getYaw(tickDelta));
-        double pitch = Math.toRadians(cam.getPitch(tickDelta));
+        double yaw = Math.toRadians(camera.getYaw());
+        double pitch = Math.toRadians(camera.getPitch());
         double sinY = Math.sin(yaw), cosY = Math.cos(yaw);
         double sinP = Math.sin(pitch), cosP = Math.cos(pitch);
 
-        double fx = -sinY * cosP, fy = -sinP, fz = cosY * cosP;
-        double rx = -cosY, rz = -sinY;
-        double ux = -rz * fy, uy = rz * fx - rx * fz, uz = rx * fy;
+        // Correct orthonormal camera basis (Forward, Right, Up)
+        double fx = -sinY * cosP;
+        double fy = -sinP;
+        double fz = cosY * cosP;
+
+        // Right = normalize(forward x (0, 1, 0)) = (-fz, 0, fx) normalized
+        double rx = -cosY;
+        double ry = 0.0;
+        double rz = -sinY;
+
+        // Up = right x forward
+        double ux = ry * fz - rz * fy;
+        double uy = rz * fx - rx * fz;
+        double uz = rx * fy - ry * fx;
 
         int w = mc.getWindow().getScaledWidth();
         int h = mc.getWindow().getScaledHeight();
         double halfW = w * 0.5;
         double halfH = h * 0.5;
+        double maxD = maxDistance.get();
         double tanHalf = Math.tan(Math.toRadians(mc.options.getFov().getValue()) * 0.5);
         double invTanHalf = 1.0 / tanHalf;
         double invTanHalfAspect = 1.0 / (tanHalf * (w / (double) h));
@@ -232,27 +243,31 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             double dz = cs.cz - cz;
 
             double pz = dx * fx + dy * fy + dz * fz;
-            if (pz <= NEAR) continue;
+            if (pz <= NEAR) continue; // skip anything behind or on the camera plane
 
-            double px = dx * rx + dz * rz;
+            double px = dx * rx + dy * ry + dz * rz;
             double py = dx * ux + dy * uy + dz * uz;
 
-            int sx = (int) ((px / pz * invTanHalfAspect * 0.5 + 0.5) * w);
-            int sy = (int) ((0.5 - py / pz * invTanHalf * 0.5) * h);
-            if (sx < -6 || sx > w + 6 || sy < -6 || sy > h + 6) continue;
+            int sx = (int) Math.round((px / pz * invTanHalfAspect * 0.5 + 0.5) * w);
+            int sy = (int) Math.round((0.5 - py / pz * invTanHalf * 0.5) * h);
+            if (sx < -ms2 - 4 || sx > w + ms2 + 4 || sy < -ms2 - 4 || sy > h + ms2 + 4) continue;
 
-            int col = cs.argb;
+            // Smooth distance fade so far storage looks cleaner
+            double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            float fade = (float) Math.max(0.22, Math.min(1.0, 1.0 - (dist / (maxD * 1.15))));
+            int col = Theme.alpha(cs.argb, fade);
 
             if (doTracers) {
-                Gfx.smoothLine(ctx, halfW, halfH, sx, sy, Theme.alpha(col, 0.7f), tWidth);
+                Gfx.smoothLine(ctx, halfW, halfH, sx, sy, Theme.alpha(cs.argb, fade * 0.65f), tWidth);
             }
 
+            // Crisp square marker around target center
             Gfx.rect(ctx, sx - ms, sy - ms, ms2, 1, col);
             Gfx.rect(ctx, sx - ms, sy + ms - 1, ms2, 1, col);
             Gfx.rect(ctx, sx - ms, sy - ms + 1, 1, ms2 - 2, col);
             Gfx.rect(ctx, sx + ms - 1, sy - ms + 1, 1, ms2 - 2, col);
 
-            if (labels && cs.dist <= lblD) {
+            if (labels && dist <= lblD) {
                 Gfx.text(ctx, cs.shortLabel, sx + ms + 3, sy - 4, col);
             }
         }
