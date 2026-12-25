@@ -197,7 +197,7 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
 
         // Use the actual rendering Camera so third-person never drifts
         Camera camera = mc.gameRenderer.getCamera();
-        Vec3d pos = camera.getPos();
+        Vec3d pos = camera.getCameraPos();
         double cx = pos.x, cy = pos.y, cz = pos.z;
 
         double yaw = Math.toRadians(camera.getYaw());
