@@ -158,7 +158,6 @@ public final class RegionMapModule extends HudModule {
                 int rh = rect[3] * cs;
 
                 Gfx.rect(ctx, rx, ry, rw, rh, color);
-                // Thinner, softer grid borders matching the second screenshot
                 Gfx.border(ctx, rx, ry, rw, rh, 0x26000000);
 
                 boolean inside = pCol >= rect[0] && pCol < rect[0] + rect[2]
@@ -213,18 +212,17 @@ public final class RegionMapModule extends HudModule {
         float scaleX = (rw - 1.5f) / (float) rawW;
         float scaleY = (rh - 1.5f) / (float) rawH;
         float scale = Math.min(scaleX, scaleY);
-        // Keep large cells slightly bolder/bigger like 29, 38, 45, 48 in the screenshot
         scale = Math.min(0.95f, Math.max(0.32f, scale));
 
         float cx = rx + rw * 0.5f;
         float cy = ry + rh * 0.5f;
         int col = highlight ? 0xFFFFFFFF : 0xCCFFFFFF;
 
-        ctx.getMatrices().push();
-        ctx.getMatrices().translate(cx, cy, 0);
-        ctx.getMatrices().scale(scale, scale, 1.0f);
+        ctx.getMatrices().pushMatrix();
+        ctx.getMatrices().translate(cx, cy);
+        ctx.getMatrices().scale(scale, scale);
         Gfx.text(ctx, text, -rawW / 2, -rawH / 2 + 1, col);
-        ctx.getMatrices().pop();
+        ctx.getMatrices().popMatrix();
     }
 
     /** Draws a crisp red directional triangle arrow with a thin dark outline. */
