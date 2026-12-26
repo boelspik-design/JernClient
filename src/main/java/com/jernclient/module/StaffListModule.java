@@ -15,254 +15,771 @@ import net.minecraft.client.network.ClientPlayNetworkHandler;
 import net.minecraft.client.network.PlayerListEntry;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.scoreboard.Team;
-import net.minecraft.text.Style;
+import net.minecraft.sound.SoundEvents;
+import net.minecraft.text.MutableText;
 import net.minecraft.text.Text;
-import net.minecraft.text.TextColor;
+import net.minecraft.util.Formatting;
+import net.minecraft.world.GameMode;
 import net.minecraft.world.World;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Optional;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
-/** Lists online players from the tab list matching staff rank text, colored icons, or custom entries. */
+/** Tracks online staff using DonutSMP's known staff list, rank/star markers, vanish checks, and region alerts. */
 public final class StaffListModule extends HudModule {
-    // Optional: lowercase usernames for known staff without a visible rank tag.
-    // Example: Set.of("staffname1", "staffname2")
+    public static final List<String> DONUT_STAFF = List.of(
+            "FluffyMaster07",
+            "archivePedro",
+            "Munkerlich",
+            "Frenk_Btw",
+            "Napooo_",
+            "auzzitech",
+            "CryptoDaveYT",
+            "W1zox_",
+            "ZEEF69",
+            "showered",
+            "CaptainMoose35",
+            "BobIsFound",
+            "NoahvdAa",
+            "0GSummer",
+            "LzouzMP5",
+            "Pastagamer08",
+            "u_vv",
+            "Owen1212055",
+            "Splaterd",
+            "Fallerfly",
+            "Bloodspulse",
+            "_chaon",
+            "Dough4",
+            "evify"
+    );
+
+    // Optional: extra lowercase usernames (e.g., newer staff not yet in DONUT_STAFF).
     private static final Set<String> CUSTOM_STAFF = Set.of();
 
-    // Optional: exact Unicode codepoints printed by "Log tab icons" (useful for pre-colored resource-pack glyphs).
-    // Example: Set.of(0xE001, 0xE002)
-    private static final Set<Integer> CUSTOM_ICON_CODES = Set.of();
+    private static final Set<String> STAFF_KEYS = buildStaffKeys();
+    private static final int[] STAR_MARKERS = {
+            0x2605, 0x2606, 0x2726, 0x2727, 0x272A, 0x272F, 0x2730, 0x2B50
+    };
+    private static final Pattern ACCOUNT_NAME = Pattern.compile("[.*]?[A-Za-z0-9_]{1,16}");
 
-    private final BoolSetting detectIcons = add(new BoolSetting("Detect icons", true));
-    private final BoolSetting matchRedPink = add(new BoolSetting("Red/pink icons", true));
-    private final BoolSetting matchPurple = add(new BoolSetting("Purple icons", true));
-    private final BoolSetting matchGreen = add(new BoolSetting("Green icons", true));
-    private final BoolSetting matchGold = add(new BoolSetting("Gold icons", false));
-    private final BoolSetting logTabIcons = add(new BoolSetting("Log tab icons", false));
+    private static final int SCAN_INTERVAL_TICKS = 10;
+    private static final int SETTLE_TICKS = 60;
+    private static final int VANISH_CONFIRM_SCANS = 2;
+    private static final int GROUP_THRESHOLD = 3;
+    private static final int SWITCH_ECHO_TICKS = 20;
+    private static final long ALERT_HIGHLIGHT_MS = 4000L;
+    private static final long ALERT_COOLDOWN_MS = 120_000L;
+    private static final long REGION_MARK_MS = 600_000L;
+    private static final long NEARBY_GRACE_MS = 10_000L;
+    private static final long WATCH_GRACE_MS = 10_000L;
 
-    private final BoolSetting showRank = add(new BoolSetting("Show rank", true));
-    private final BoolSetting showPing = add(new BoolSetting("Show ping", true));
-    private final BoolSetting markNearby = add(new BoolSetting("Mark nearby", true));
-    private final BoolSetting includeBuilders = add(new BoolSetting("Include builders", false));
-    private final BoolSetting ignoreSelf = add(new BoolSetting("Ignore self", true));
+    // Settings
+    private final ModeSetting matchMode = add(new ModeSetting("Match mode", "Donut + Ranks", "Donut + Ranks", "Donut Only", "Ranks Only"));
+    private final BoolSetting matchStars = add(new BoolSetting("Match star icons", false));
+    private final BoolSetting regionAlert = add(new BoolSetting("Region alert", true));
+    private final BoolSetting chatAlerts = add(new BoolSetting("Chat alerts", true));
+    private final BoolSetting soundAlerts = add(new BoolSetting("Sound alerts", true));
+    private final BoolSetting showRank = add(new BoolSetting("Show rank", false));
+    private final BoolSetting showPing = add(new BoolSetting("Show ping", false));
     private final BoolSetting hideWhenEmpty = add(new BoolSetting("Hide if empty", false));
-    private final ModeSetting sortMode = add(new ModeSetting("Sort", "Rank", "Rank", "Name", "Ping"));
-    private final NumberSetting maxRows = add(new NumberSetting("Max rows", 10, 1, 24, 1));
-    private final NumberSetting refreshMs = add(new NumberSetting("Refresh (ms)", 500, 100, 3000, 100));
+    private final NumberSetting maxRows = add(new NumberSetting("Max rows", 8, 1, 24, 1));
 
-    private final ColorSetting highColor = add(new ColorSetting("High Rank Color", 0xFFFF3B5C));
-    private final ColorSetting modColor = add(new ColorSetting("Mod Color", 0xFFFFB703));
-    private final ColorSetting helperColor = add(new ColorSetting("Helper Color", 0xFF2DD4BF));
-    private final ColorSetting builderColor = add(new ColorSetting("Builder Color", 0xFFA855F7));
+    // Colors
+    private final ColorSetting alertColor = add(new ColorSetting("Near / Alert", 0xFFFF3B5C));
+    private final ColorSetting regionColor = add(new ColorSetting("In Region", 0xFFA855F7));
+    private final ColorSetting hiddenColor = add(new ColorSetting("Spec / Vanish", 0xFFFFB703));
+    private final ColorSetting onlineColor = add(new ColorSetting("Online", 0xFF2DD4BF));
 
-    private enum Tier { HIGH, MOD, HELPER, BUILDER }
+    public enum Presence {
+        ONLINE,
+        SPECTATOR,
+        VANISHED
+    }
 
-    private record StyledChar(int cp, int rgb) {}
+    private record RankMatch(String rank, int seniority) {}
 
-    private record RankMatch(String label, int priority, Tier tier) {}
+    private record Classified(
+            String name,
+            Text display,
+            Team team,
+            Text prefix,
+            Text suffix,
+            RankMatch match
+    ) {
+        boolean isFor(String name, Text display, Team team, Text prefix, Text suffix) {
+            return this.display == display
+                    && this.team == team
+                    && this.prefix == prefix
+                    && this.suffix == suffix
+                    && this.name.equals(name);
+        }
+    }
 
-    private record StaffEntry(String name, String rank, int priority, Tier tier, int ping, boolean nearby) {}
+    private static final class Sighting {
+        long provenAt;
+        long watchingSince;
+        long alertedAt;
+        long highlightUntil;
+        boolean nearby;
+        float distance;
+        long bodyLostAt;
+        int bodyTick;
+        int switchAlertTick = -1;
+        boolean switchedToSpectator;
+        long untrackedSince;
 
-    private record HudRow(String left, String right, Tier tier, boolean nearby) {}
+        boolean marked(long now) {
+            return nearby || (provenAt != 0L && (now - provenAt) < REGION_MARK_MS);
+        }
 
-    private record HudSnapshot(HudRow[] rows, int totalCount, int hiddenCount, int hudW, int hudH) {}
+        void prove(long now) {
+            if (!watching(now)) {
+                watchingSince = now;
+            }
+            provenAt = now;
+        }
 
-    private static final HudSnapshot EMPTY_SNAP = new HudSnapshot(new HudRow[0], 0, 0, 148, 43);
+        boolean watching(long now) {
+            return nearby || (provenAt != 0L && (now - provenAt) < WATCH_GRACE_MS);
+        }
+
+        boolean coolingDown(long now) {
+            return alertedAt != 0L && (now - alertedAt) < ALERT_COOLDOWN_MS;
+        }
+    }
+
+    private static final class Staff {
+        final UUID id;
+        String name = "";
+        String rank = "STAFF";
+        int seniority = 50;
+        Presence presence = Presence.ONLINE;
+        GameMode lastGameMode = null;
+        int ping = -1;
+        int offTabScans = 0;
+
+        Staff(UUID id) {
+            this.id = id;
+        }
+
+        void update(String name, RankMatch match, Presence presence, GameMode mode, int ping) {
+            this.name = name;
+            this.rank = match.rank;
+            this.seniority = match.seniority;
+            this.presence = presence;
+            this.lastGameMode = mode;
+            this.ping = ping;
+        }
+    }
+
+    private static final class Changes {
+        final List<Staff> joined = new ArrayList<>();
+        final List<Staff> changed = new ArrayList<>();
+        final List<Staff> left = new ArrayList<>();
+
+        boolean isEmpty() {
+            return joined.isEmpty() && changed.isEmpty() && left.isEmpty();
+        }
+    }
+
+    private record HudRow(
+            String name,
+            String rank,
+            Presence presence,
+            boolean nearby,
+            boolean inRegion,
+            boolean watching,
+            long watchingSince,
+            float distance,
+            int ping,
+            long highlightUntil
+    ) {}
+
+    private record HudSnapshot(
+            HudRow[] rows,
+            int totalCount,
+            int hiddenCount,
+            int hudW,
+            int hudH
+    ) {}
+
+    private static final HudSnapshot EMPTY_SNAP = new HudSnapshot(new HudRow[0], 0, 0, 152, 43);
 
     private static boolean profileMethodsLookedUp;
     private static Method profileNameMethod;
     private static Method profileIdMethod;
 
-    private volatile HudSnapshot hudSnap = EMPTY_SNAP;
+    private final Map<UUID, Staff> staff = new LinkedHashMap<>();
+    private final Map<UUID, Classified> classified = new HashMap<>();
+    private final Map<UUID, Sighting> sightings = new HashMap<>();
+    private List<Staff> sorted = List.of();
+
+    private ClientPlayNetworkHandler lastConnection = null;
     private World lastWorld = null;
-    private long lastRefreshMs = 0L;
+    private int ticksToScan = 0;
+    private int settleTicks = 0;
+    private int tickCount = 0;
+    private boolean primed = false;
+    private boolean resort = false;
+    private boolean lastRegionAlert = true;
     private int lastConfigHash = 0;
-    private boolean lastLogTabIcons = false;
+
+    private volatile HudSnapshot hudSnap = EMPTY_SNAP;
 
     public StaffListModule() {
         super("Staff List",
-              "Lists online players from the tab list with staff rank tags, colored icons, or matching names.",
+              "Lists online DonutSMP staff and rank matches with vanish and proximity tracking.",
               Category.VISUALS, false, "Top Left", 8, 196);
     }
 
-    private int colorOf(Tier tier) {
-        return switch (tier) {
-            case HIGH -> 0xFF000000 | (highColor.rgb() & 0xFFFFFF);
-            case MOD -> 0xFF000000 | (modColor.rgb() & 0xFFFFFF);
-            case HELPER -> 0xFF000000 | (helperColor.rgb() & 0xFFFFFF);
-            case BUILDER -> 0xFF000000 | (builderColor.rgb() & 0xFFFFFF);
-        };
+    private static Set<String> buildStaffKeys() {
+        Set<String> keys = new HashSet<>();
+        for (String name : DONUT_STAFF) {
+            keys.add(name.toLowerCase(Locale.ROOT));
+        }
+        for (String name : CUSTOM_STAFF) {
+            keys.add(name.toLowerCase(Locale.ROOT));
+        }
+        return Set.copyOf(keys);
+    }
+
+    public static boolean isKnownStaff(String name) {
+        return name != null && STAFF_KEYS.contains(name.toLowerCase(Locale.ROOT));
+    }
+
+    private static boolean isAccount(UUID id, String name) {
+        return id != null && name != null && id.version() != 2 && ACCOUNT_NAME.matcher(name).matches();
     }
 
     private int configHash() {
-        int h = sortMode.get().hashCode();
-        h = 31 * h + (detectIcons.get() ? 1 : 0);
-        h = 31 * h + (matchRedPink.get() ? 1 : 0);
-        h = 31 * h + (matchPurple.get() ? 1 : 0);
-        h = 31 * h + (matchGreen.get() ? 1 : 0);
-        h = 31 * h + (matchGold.get() ? 1 : 0);
+        int h = matchMode.get().hashCode();
+        h = 31 * h + (matchStars.get() ? 1 : 0);
         h = 31 * h + (showRank.get() ? 1 : 0);
         h = 31 * h + (showPing.get() ? 1 : 0);
-        h = 31 * h + (markNearby.get() ? 1 : 0);
-        h = 31 * h + (includeBuilders.get() ? 1 : 0);
-        h = 31 * h + (ignoreSelf.get() ? 1 : 0);
         h = 31 * h + maxRows.intValue();
         return h;
     }
 
+    private void forget() {
+        staff.clear();
+        sorted = List.of();
+        classified.clear();
+        forgetRegion();
+        hudSnap = EMPTY_SNAP;
+    }
+
+    private void forgetRegion() {
+        sightings.clear();
+        resort = true;
+    }
+
     @Override
     protected void onDisable() {
-        hudSnap = EMPTY_SNAP;
+        forget();
+        lastConnection = null;
         lastWorld = null;
-        lastRefreshMs = 0L;
-        lastConfigHash = 0;
-        lastLogTabIcons = false;
+        primed = false;
+        settleTicks = 0;
+        ticksToScan = 0;
     }
 
     @Override
     public void onTick(MinecraftClient mc) {
         if (mc == null || mc.player == null || mc.world == null) {
-            if (hudSnap != EMPTY_SNAP) onDisable();
+            if (lastConnection != null || !staff.isEmpty() || !sightings.isEmpty()) {
+                forget();
+            }
+            lastConnection = null;
+            lastWorld = null;
+            primed = false;
             return;
         }
 
-        long now = System.currentTimeMillis();
+        ClientPlayNetworkHandler conn = mc.getNetworkHandler();
+        if (conn == null) {
+            if (lastConnection != null || !staff.isEmpty()) {
+                forget();
+            }
+            lastConnection = null;
+            primed = false;
+            return;
+        }
+
+        if (conn != lastConnection) {
+            lastConnection = conn;
+            lastWorld = mc.world;
+            forget();
+            settleTicks = SETTLE_TICKS;
+            ticksToScan = 0;
+            primed = false;
+        } else if (mc.world != lastWorld) {
+            // Dimension or shard switch clears region proximity markings while keeping the staff list alive.
+            lastWorld = mc.world;
+            forgetRegion();
+        }
+
+        boolean regOn = regionAlert.get();
+        if (!regOn && lastRegionAlert) {
+            forgetRegion();
+        }
+        lastRegionAlert = regOn;
+
         int cfg = configHash();
-        boolean logNow = logTabIcons.get();
-        boolean shouldLog = logNow && !lastLogTabIcons;
-        lastLogTabIcons = logNow;
-
-        boolean worldChanged = mc.world != lastWorld;
-        boolean cfgChanged = cfg != lastConfigHash;
-
-        if (!worldChanged && !cfgChanged && !shouldLog && (now - lastRefreshMs) < refreshMs.intValue()) {
-            return;
+        if (cfg != lastConfigHash) {
+            lastConfigHash = cfg;
+            classified.clear();
+            ticksToScan = 0;
+            resort = true;
         }
 
-        lastWorld = mc.world;
-        lastConfigHash = cfg;
-        lastRefreshMs = now;
-        rebuildSnapshot(mc, shouldLog);
+        if (settleTicks > 0) settleTicks--;
+        tickCount++;
+        long now = System.currentTimeMillis();
+
+        if (regOn) {
+            checkGameModeSwitches(mc, conn, now);
+            trackBodies(mc, now);
+        }
+
+        boolean hudDirty = false;
+        if (--ticksToScan <= 0) {
+            ticksToScan = SCAN_INTERVAL_TICKS;
+            Changes changes = scan(mc, conn, now);
+            if (primed) {
+                announce(mc, changes);
+            } else if (settleTicks == 0) {
+                primed = true;
+            }
+            hudDirty = true;
+        }
+
+        if (resort) {
+            sortView(now);
+            hudDirty = true;
+        }
+
+        if (hudDirty || (!sightings.isEmpty() && (tickCount & 3) == 0)) {
+            publishHud(now);
+        }
     }
 
-    private void rebuildSnapshot(MinecraftClient mc, boolean shouldLog) {
-        ClientPlayNetworkHandler handler = mc.getNetworkHandler();
-        if (handler == null || mc.player == null || mc.world == null) {
-            hudSnap = EMPTY_SNAP;
-            return;
+    private Changes scan(MinecraftClient mc, ClientPlayNetworkHandler conn, long now) {
+        UUID self = mc.player.getUuid();
+        String mode = matchMode.get();
+        boolean checkDonut = !"Ranks Only".equals(mode);
+        boolean checkRanks = !"Donut Only".equals(mode);
+        boolean checkStars = checkRanks && matchStars.get();
+
+        Set<UUID> listed = new HashSet<>();
+        for (PlayerListEntry info : conn.getListedPlayerListEntries()) {
+            UUID id = profileId(info.getProfile());
+            if (id != null) listed.add(id);
         }
 
-        boolean doIcons = detectIcons.get();
-        boolean doRedPink = matchRedPink.get();
-        boolean doPurple = matchPurple.get();
-        boolean doGreen = matchGreen.get();
-        boolean doGold = matchGold.get();
-        boolean doNearby = markNearby.get();
-        boolean doBuilders = includeBuilders.get();
-        boolean skipSelf = ignoreSelf.get();
-        UUID selfId = mc.player.getUuid();
+        Changes changes = new Changes();
+        Set<UUID> inTab = new HashSet<>();
 
-        Set<UUID> nearbyIds = new HashSet<>();
-        if (doNearby) {
-            for (PlayerEntity p : mc.world.getPlayers()) {
-                if (p != mc.player) {
-                    nearbyIds.add(p.getUuid());
-                }
-            }
-        }
-
-        int logged = 0;
-        List<StaffEntry> matches = new ArrayList<>();
-
-        for (PlayerListEntry entry : handler.getPlayerList()) {
-            GameProfile profile = entry.getProfile();
+        for (PlayerListEntry info : conn.getPlayerList()) {
+            GameProfile profile = info.getProfile();
             UUID id = profileId(profile);
-            if (skipSelf && id != null && id.equals(selfId)) continue;
+            String name = profileName(profile);
+            if (id == null || id.equals(self) || !isAccount(id, name)) continue;
 
-            String username = profileName(profile);
-            Text display = entry.getDisplayName();
-            Team team = entry.getScoreboardTeam();
-            Text prefix = team != null ? team.getPrefix() : null;
-            Text suffix = team != null ? team.getSuffix() : null;
+            boolean donutMatch = checkDonut && isKnownStaff(name);
+            RankMatch rankMatch = checkRanks ? matchRankCached(info, id, name, checkStars) : null;
+            if (!donutMatch && rankMatch == null) continue;
 
-            List<StyledChar> prefixChars = new ArrayList<>();
-            List<StyledChar> displayChars = new ArrayList<>();
-            List<StyledChar> suffixChars = new ArrayList<>();
-            collectStyledChars(prefix, prefixChars);
-            collectStyledChars(display, displayChars);
-            collectStyledChars(suffix, suffixChars);
-
-            if (username.isEmpty() && !displayChars.isEmpty()) {
-                username = toPlainString(displayChars).trim();
+            if (rankMatch == null) {
+                rankMatch = new RankMatch("STAFF", 50);
             }
-            if (username.isEmpty()) continue;
 
-            // Remove the player's own username before scanning rank text or icons.
-            removeUsername(displayChars, username);
+            inTab.add(id);
+            GameMode gm = info.getGameMode();
+            Presence presence = gm == GameMode.SPECTATOR
+                    ? Presence.SPECTATOR
+                    : (listed.contains(id) ? Presence.ONLINE : Presence.VANISHED);
 
-            List<StyledChar> allRankChars = new ArrayList<>(prefixChars.size() + displayChars.size() + suffixChars.size() + 2);
-            allRankChars.addAll(prefixChars);
-            allRankChars.add(new StyledChar(' ', -1));
-            allRankChars.addAll(displayChars);
-            allRankChars.add(new StyledChar(' ', -1));
-            allRankChars.addAll(suffixChars);
-
-            if (shouldLog && logged < 20) {
-                String iconDump = formatIconDump(allRankChars);
-                if (!iconDump.isEmpty()) {
-                    System.out.println("[StaffList] " + username + " -> " + iconDump);
-                    logged++;
+            Staff tracked = staff.get(id);
+            if (tracked == null) {
+                tracked = new Staff(id);
+                tracked.update(name, rankMatch, presence, gm, info.getLatency());
+                staff.put(id, tracked);
+                changes.joined.add(tracked);
+            } else {
+                Presence before = tracked.presence;
+                tracked.update(name, rankMatch, presence, gm, info.getLatency());
+                tracked.offTabScans = 0;
+                if (before != presence) {
+                    changes.changed.add(tracked);
                 }
             }
-
-            String folded = foldSmallCaps(toPlainString(allRankChars));
-            RankMatch match = matchRank(folded, doBuilders);
-
-            if (match == null && CUSTOM_STAFF.contains(username.toLowerCase(Locale.ROOT))) {
-                match = new RankMatch("STAFF", 35, Tier.HELPER);
-            }
-
-            if (match == null && doIcons) {
-                match = matchIcons(allRankChars, doRedPink, doPurple, doGreen, doGold);
-            }
-
-            if (match == null) continue;
-
-            boolean isNearby = doNearby && id != null && nearbyIds.contains(id);
-            matches.add(new StaffEntry(username, match.label, match.priority, match.tier, entry.getLatency(), isNearby));
         }
 
-        if (shouldLog && logged == 0) {
-            System.out.println("[StaffList] No non-ASCII prefix/display symbols found in current tab list.");
+        classified.keySet().retainAll(inTab);
+        List<UUID> toRemove = new ArrayList<>();
+        for (Staff tracked : staff.values()) {
+            if (!inTab.contains(tracked.id)) {
+                if (mc.world.getPlayerByUuid(tracked.id) != null) {
+                    if (++tracked.offTabScans >= VANISH_CONFIRM_SCANS && tracked.presence != Presence.VANISHED) {
+                        tracked.presence = Presence.VANISHED;
+                        changes.changed.add(tracked);
+                    }
+                } else {
+                    toRemove.add(tracked.id);
+                    changes.left.add(tracked);
+                }
+            }
+        }
+        for (UUID id : toRemove) {
+            staff.remove(id);
         }
 
-        if (sortMode.is("Name")) {
-            matches.sort((a, b) -> a.name.compareToIgnoreCase(b.name));
-        } else if (sortMode.is("Ping")) {
-            matches.sort((a, b) -> {
-                int pa = a.ping < 0 ? Integer.MAX_VALUE : a.ping;
-                int pb = b.ping < 0 ? Integer.MAX_VALUE : b.ping;
-                int cmp = Integer.compare(pa, pb);
-                if (cmp != 0) return cmp;
-                cmp = Integer.compare(b.priority, a.priority);
-                if (cmp != 0) return cmp;
-                return a.name.compareToIgnoreCase(b.name);
-            });
+        pruneSightings(now);
+        sortView(now);
+        return changes;
+    }
+
+    private void checkGameModeSwitches(MinecraftClient mc, ClientPlayNetworkHandler conn, long now) {
+        if (staff.isEmpty()) return;
+        for (Staff tracked : staff.values()) {
+            PlayerListEntry info = conn.getPlayerListEntry(tracked.id);
+            if (info == null) continue;
+            GameMode current = info.getGameMode();
+            GameMode prev = tracked.lastGameMode;
+            if (current == null || prev == null || current == prev) continue;
+
+            tracked.lastGameMode = current;
+            Sighting seen = sightings.computeIfAbsent(tracked.id, k -> new Sighting());
+            if (!seen.marked(now)) resort = true;
+            seen.prove(now);
+
+            if (!seen.coolingDown(now)) {
+                seen.switchAlertTick = tickCount;
+                seen.switchedToSpectator = (current == GameMode.SPECTATOR);
+                triggerAlert(mc, seen, now, tracked.name,
+                        current == GameMode.SPECTATOR ? "switched to Spectator" : "switched to " + formatMode(current));
+            }
+        }
+    }
+
+    private void trackBodies(MinecraftClient mc, long now) {
+        if (staff.isEmpty()) return;
+        PlayerEntity self = mc.player;
+
+        for (PlayerEntity body : mc.world.getPlayers()) {
+            if (body == self) continue;
+            Staff tracked = staff.get(body.getUuid());
+            if (tracked == null) continue;
+
+            Sighting seen = sightings.computeIfAbsent(tracked.id, k -> new Sighting());
+            seen.prove(now);
+            seen.bodyTick = tickCount;
+            seen.distance = self.distanceTo(body);
+
+            if (!seen.nearby) {
+                seen.nearby = true;
+                resort = true;
+                boolean newAppearance = seen.bodyLostAt == 0L || (now - seen.bodyLostAt) > NEARBY_GRACE_MS;
+                if (newAppearance) {
+                    triggerAlert(mc, seen, now, tracked.name, "spotted nearby (" + Math.round(seen.distance) + "m)");
+                }
+            }
+        }
+
+        for (Sighting seen : sightings.values()) {
+            if (seen.nearby && seen.bodyTick != tickCount) {
+                seen.nearby = false;
+                seen.bodyLostAt = now;
+                resort = true;
+            }
+        }
+    }
+
+    private void pruneSightings(long now) {
+        boolean[] removed = {false};
+        sightings.entrySet().removeIf(entry -> {
+            Sighting seen = entry.getValue();
+            if (staff.containsKey(entry.getKey())) {
+                seen.untrackedSince = 0L;
+                return false;
+            }
+            if (seen.untrackedSince == 0L) {
+                seen.untrackedSince = now;
+                return false;
+            }
+            if ((now - seen.untrackedSince) > WATCH_GRACE_MS) {
+                removed[0] = true;
+                return true;
+            }
+            return false;
+        });
+        if (removed[0]) resort = true;
+    }
+
+    private void sortView(long now) {
+        List<Staff> view = new ArrayList<>(staff.values());
+        view.sort(Comparator
+                .comparingInt((Staff s) -> groupOf(s, now))
+                .thenComparingInt(s -> s.seniority)
+                .thenComparing(s -> s.name, String.CASE_INSENSITIVE_ORDER));
+        sorted = List.copyOf(view);
+        resort = false;
+    }
+
+    private int groupOf(Staff s, long now) {
+        Sighting seen = sightings.get(s.id);
+        if (seen != null && seen.nearby) return 0;
+        if (seen != null && seen.marked(now)) return 1;
+        return s.presence != Presence.ONLINE ? 2 : 3;
+    }
+
+    private void triggerAlert(MinecraftClient mc, Sighting seen, long now, String name, String detail) {
+        seen.alertedAt = now;
+        seen.highlightUntil = now + ALERT_HIGHLIGHT_MS;
+        if (primed && chatAlerts.get() && mc.player != null) {
+            MutableText msg = Text.literal("[Staff] ").formatted(Formatting.AQUA)
+                    .append(Text.literal(name).formatted(Formatting.WHITE))
+                    .append(Text.literal(" " + detail).formatted(Formatting.RED));
+            mc.player.sendMessage(msg, false);
+        }
+        if (primed && soundAlerts.get() && mc.player != null) {
+            mc.player.playSound(SoundEvents.ENTITY_EXPERIENCE_ORB_PICKUP, 0.85f, 1.25f);
+        }
+    }
+
+    private void announce(MinecraftClient mc, Changes changes) {
+        changes.changed.removeIf(this::echoesSwitchAlert);
+        if (changes.isEmpty()) return;
+
+        if (chatAlerts.get() && mc.player != null) {
+            sendGroup(mc, changes.joined, "joined", Formatting.YELLOW);
+            for (Staff s : changes.changed) {
+                String text = switch (s.presence) {
+                    case ONLINE -> "is visible again";
+                    case SPECTATOR -> "switched to Spectator";
+                    case VANISHED -> s.offTabScans > 0 ? "vanished (off TAB, still nearby)" : "vanished (hidden from TAB)";
+                };
+                Formatting col = s.presence == Presence.ONLINE ? Formatting.GREEN : Formatting.RED;
+                sendSingle(mc, s, text, col);
+            }
+            for (Staff s : changes.left) {
+                String text = s.presence == Presence.VANISHED ? "is out of sight" : "left";
+                Formatting col = s.presence == Presence.VANISHED ? Formatting.YELLOW : Formatting.GREEN;
+                sendSingle(mc, s, text, col);
+            }
+        }
+
+        boolean urgent = !changes.joined.isEmpty() || changes.changed.stream().anyMatch(s -> s.presence != Presence.ONLINE);
+        if (urgent && soundAlerts.get() && mc.player != null) {
+            mc.player.playSound(SoundEvents.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.25f);
+        }
+    }
+
+    private void sendGroup(MinecraftClient mc, List<Staff> group, String verb, Formatting color) {
+        if (group.isEmpty()) return;
+        if (group.size() > GROUP_THRESHOLD) {
+            StringBuilder names = new StringBuilder();
+            for (int i = 0; i < group.size(); i++) {
+                if (i > 0) names.append(", ");
+                names.append(group.get(i).name);
+            }
+            MutableText msg = Text.literal("[Staff] ").formatted(Formatting.AQUA)
+                    .append(Text.literal(group.size() + " staff " + verb + ": ").formatted(color))
+                    .append(Text.literal(names.toString()).formatted(Formatting.WHITE));
+            mc.player.sendMessage(msg, false);
         } else {
-            matches.sort((a, b) -> {
-                int cmp = Integer.compare(b.priority, a.priority);
-                if (cmp != 0) return cmp;
-                return a.name.compareToIgnoreCase(b.name);
-            });
+            for (Staff s : group) {
+                String note = switch (s.presence) {
+                    case ONLINE -> "";
+                    case SPECTATOR -> " (spectating)";
+                    case VANISHED -> " (vanished)";
+                };
+                sendSingle(mc, s, verb + note, color);
+            }
+        }
+    }
+
+    private void sendSingle(MinecraftClient mc, Staff s, String action, Formatting color) {
+        MutableText msg = Text.literal("[Staff] ").formatted(Formatting.AQUA)
+                .append(Text.literal(s.name).formatted(Formatting.WHITE))
+                .append(Text.literal(" (" + s.rank + ") ").formatted(Formatting.GRAY))
+                .append(Text.literal(action).formatted(color));
+        mc.player.sendMessage(msg, false);
+    }
+
+    private boolean echoesSwitchAlert(Staff s) {
+        Sighting seen = sightings.get(s.id);
+        if (seen != null && seen.switchAlertTick >= 0 && (tickCount - seen.switchAlertTick) <= SWITCH_ECHO_TICKS) {
+            return s.presence == Presence.SPECTATOR
+                    ? seen.switchedToSpectator
+                    : (s.presence == Presence.ONLINE && !seen.switchedToSpectator);
+        }
+        return false;
+    }
+
+    private RankMatch matchRankCached(PlayerListEntry info, UUID id, String name, boolean checkStars) {
+        Team team = info.getScoreboardTeam();
+        Text display = info.getDisplayName();
+        Text prefix = team == null ? null : team.getPrefix();
+        Text suffix = team == null ? null : team.getSuffix();
+
+        Classified last = classified.get(id);
+        if (last != null && last.isFor(name, display, team, prefix, suffix)) {
+            return last.match;
         }
 
-        int total = matches.size();
+        String displayStr = display == null ? "" : stripUsernameOnce(stripFormatting(display.getString()), name);
+        String prefixStr = prefix == null ? "" : stripFormatting(prefix.getString());
+        String suffixStr = suffix == null ? "" : stripFormatting(suffix.getString());
+        String teamName = team == null ? "" : team.getName();
+
+        String combined = foldSmallCaps(prefixStr + " " + displayStr + " " + suffixStr + " " + teamName);
+        RankMatch match = matchTextRank(combined);
+
+        if (match == null && checkStars && hasStarMarker(prefixStr + displayStr + suffixStr)) {
+            match = new RankMatch("STAFF", 55);
+        }
+
+        classified.put(id, new Classified(name, display, team, prefix, suffix, match));
+        return match;
+    }
+
+    private static RankMatch matchTextRank(String text) {
+        if (containsAny(text, "co-owner", "co owner", "owner")) return new RankMatch("OWNER", 10);
+        if (containsAny(text, "manager")) return new RankMatch("MANAGER", 15);
+        if (containsAny(text, "sr-admin", "sr admin", "sr.admin", "head admin", "administrator", "admin")) return new RankMatch("ADMIN", 20);
+        if (containsAny(text, "developer", "dev")) return new RankMatch("DEV", 25);
+        if (containsAny(text, "sr-mod", "sr mod", "sr.mod", "senior-mod", "senior mod", "srmod")) return new RankMatch("SR MOD", 30);
+        if (containsAny(text, "moderator", "mod")) return new RankMatch("MOD", 35);
+        if (containsAny(text, "trial-mod", "trial mod", "jr mod", "jrmod")) return new RankMatch("TRIAL MOD", 40);
+        if (containsAny(text, "sr-helper", "sr helper", "senior-helper", "senior helper")) return new RankMatch("SR HELPER", 42);
+        if (containsAny(text, "helper", "trial-helper", "trial helper", "support")) return new RankMatch("HELPER", 45);
+        if (containsAny(text, "staff")) return new RankMatch("STAFF", 50);
+        return null;
+    }
+
+    private static boolean hasStarMarker(String text) {
+        for (int i = 0; i < text.length(); ) {
+            int cp = text.codePointAt(i);
+            for (int marker : STAR_MARKERS) {
+                if (cp == marker) return true;
+            }
+            i += Character.charCount(cp);
+        }
+        return false;
+    }
+
+    private static boolean containsAny(String text, String... tokens) {
+        for (String token : tokens) {
+            int from = 0;
+            int len = token.length();
+            while (true) {
+                int idx = text.indexOf(token, from);
+                if (idx < 0) break;
+                boolean startOk = idx == 0 || !isAsciiLetter(text.charAt(idx - 1));
+                int end = idx + len;
+                boolean endOk = end == text.length() || !isAsciiLetter(text.charAt(end));
+                if (startOk && endOk) return true;
+                from = idx + 1;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAsciiLetter(char c) {
+        return c >= 'a' && c <= 'z';
+    }
+
+    private static String stripFormatting(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c == '\u00A7') {
+                i++;
+                continue;
+            }
+            sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    private static String stripUsernameOnce(String text, String username) {
+        if (text.isEmpty() || username.isEmpty()) return text;
+        int idx = text.toLowerCase(Locale.ROOT).indexOf(username.toLowerCase(Locale.ROOT));
+        if (idx < 0) return text;
+        return text.substring(0, idx) + " " + text.substring(idx + username.length());
+    }
+
+    private static String foldSmallCaps(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = Character.toLowerCase(raw.charAt(i));
+            c = switch (c) {
+                case '\u1D00' -> 'a';
+                case '\u0299' -> 'b';
+                case '\u1D04' -> 'c';
+                case '\u1D05' -> 'd';
+                case '\u1D07' -> 'e';
+                case '\uA730' -> 'f';
+                case '\u0262' -> 'g';
+                case '\u029C' -> 'h';
+                case '\u026A' -> 'i';
+                case '\u1D0A' -> 'j';
+                case '\u1D0B' -> 'k';
+                case '\u029F' -> 'l';
+                case '\u1D0D' -> 'm';
+                case '\u0274' -> 'n';
+                case '\u1D0F' -> 'o';
+                case '\u1D18' -> 'p';
+                case '\u0280' -> 'r';
+                case '\uA731' -> 's';
+                case '\u1D1B' -> 't';
+                case '\u1D1C' -> 'u';
+                case '\u1D20' -> 'v';
+                case '\u1D21' -> 'w';
+                case '\u028F' -> 'y';
+                case '\u1D22' -> 'z';
+                default -> c;
+            };
+            sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    private static String formatMode(GameMode gm) {
+        if (gm == null) return "unknown";
+        String n = gm.name().toLowerCase(Locale.ROOT);
+        return Character.toUpperCase(n.charAt(0)) + n.substring(1);
+    }
+
+    private static String formatAge(long ms) {
+        long total = Math.max(0L, ms) / 1000L;
+        long hours = total / 3600L;
+        long minutes = (total / 60L) % 60L;
+        long seconds = total % 60L;
+        StringBuilder out = new StringBuilder(8);
+        if (hours > 0L) {
+            out.append(hours).append(minutes < 10L ? ":0" : ":");
+        }
+        return out.append(minutes).append(seconds < 10L ? ":0" : ":").append(seconds).toString();
+    }
+
+    private void publishHud(long now) {
+        List<Staff> all = sorted;
+        int total = all.size();
         int cap = Math.max(1, maxRows.intValue());
         int shown = Math.min(total, cap);
         int hidden = Math.max(0, total - shown);
@@ -270,342 +787,66 @@ public final class StaffListModule extends HudModule {
         boolean incRank = showRank.get();
         boolean incPing = showPing.get();
         HudRow[] rows = new HudRow[shown];
-        int w = Math.max(148, Gfx.width("STAFF LIST") + Gfx.width(String.valueOf(total)) + 34);
+        int w = Math.max(152, Gfx.width("STAFF LIST") + Gfx.width(String.valueOf(total)) + 34);
 
         for (int i = 0; i < shown; i++) {
-            StaffEntry e = matches.get(i);
-            StringBuilder right = new StringBuilder();
-            if (incRank) right.append(e.rank);
-            if (e.nearby) {
-                if (!right.isEmpty()) right.append("  ");
-                right.append("NEAR");
-            }
-            if (incPing && e.ping >= 0) {
-                if (!right.isEmpty()) right.append("  ");
-                right.append(e.ping).append("ms");
-            }
-            String rightStr = right.toString();
-            rows[i] = new HudRow(e.name, rightStr, e.tier, e.nearby);
+            Staff s = all.get(i);
+            Sighting seen = sightings.get(s.id);
+            boolean nearby = seen != null && seen.nearby;
+            boolean inRegion = seen != null && seen.marked(now);
+            boolean watching = seen != null && seen.watching(now);
+            long watchSince = watching ? seen.watchingSince : 0L;
+            float dist = nearby ? seen.distance : -1.0f;
+            long hlUntil = seen != null ? seen.highlightUntil : 0L;
 
-            int rowW = 20 + Gfx.width(e.name) + (rightStr.isEmpty() ? 0 : 12 + Gfx.width(rightStr)) + 10;
+            rows[i] = new HudRow(s.name, s.rank, s.presence, nearby, inRegion, watching, watchSince, dist, s.ping, hlUntil);
+
+            String sampleRight = buildRightLabel(rows[i], now, incRank, incPing);
+            int rowW = 20 + Gfx.width(s.name) + (sampleRight.isEmpty() ? 0 : 12 + Gfx.width(sampleRight)) + 10;
             if (rowW > w) w = rowW;
         }
 
         if (shown == 0) {
-            w = Math.max(w, Gfx.width("No staff visible") + 20);
+            w = Math.max(w, Gfx.width("No staff online") + 20);
         }
         int h = 23 + Math.max(1, shown) * 12 + (hidden > 0 ? 12 : 0) + 8;
         hudSnap = new HudSnapshot(rows, total, hidden, w, h);
     }
 
-    private static void collectStyledChars(Text text, List<StyledChar> out) {
-        if (text == null) return;
-        text.<Void>visit((style, part) -> {
-            TextColor tc = style.getColor();
-            int baseRgb = tc != null ? (tc.getRgb() & 0xFFFFFF) : -1;
-            int activeRgb = baseRgb;
-
-            for (int i = 0; i < part.length(); ) {
-                char ch = part.charAt(i);
-                if (ch == '\u00A7' && i + 1 < part.length()) {
-                    char code = Character.toLowerCase(part.charAt(i + 1));
-                    if (code == 'x') {
-                        int hex = parseSectionHex(part, i);
-                        if (hex >= 0) {
-                            activeRgb = hex;
-                            i += 14;
-                            continue;
-                        }
-                    } else if (code == 'r') {
-                        activeRgb = baseRgb;
-                        i += 2;
-                        continue;
-                    } else {
-                        int leg = legacyColorRgb(code);
-                        if (leg >= 0) {
-                            activeRgb = leg;
-                            i += 2;
-                            continue;
-                        }
-                        if (code == 'k' || code == 'l' || code == 'm' || code == 'n' || code == 'o') {
-                            i += 2;
-                            continue;
-                        }
-                    }
-                }
-
-                int cp = part.codePointAt(i);
-                out.add(new StyledChar(cp, activeRgb));
-                i += Character.charCount(cp);
-            }
-            return Optional.empty();
-        }, Style.EMPTY);
-    }
-
-    private static int parseSectionHex(String part, int start) {
-        if (start + 13 >= part.length()) return -1;
-        int rgb = 0;
-        for (int k = 0; k < 6; k++) {
-            if (part.charAt(start + 2 + k * 2) != '\u00A7') return -1;
-            int d = Character.digit(part.charAt(start + 3 + k * 2), 16);
-            if (d < 0) return -1;
-            rgb = (rgb << 4) | d;
-        }
-        return rgb;
-    }
-
-    private static int legacyColorRgb(char code) {
-        return switch (code) {
-            case '0' -> 0x000000;
-            case '1' -> 0x0000AA;
-            case '2' -> 0x00AA00;
-            case '3' -> 0x00AAAA;
-            case '4' -> 0xAA0000;
-            case '5' -> 0xAA00AA;
-            case '6' -> 0xFFAA00;
-            case '7' -> 0xAAAAAA;
-            case '8' -> 0x555555;
-            case '9' -> 0x5555FF;
-            case 'a' -> 0x55FF55;
-            case 'b' -> 0x55FFFF;
-            case 'c' -> 0xFF5555;
-            case 'd' -> 0xFF55FF;
-            case 'e' -> 0xFFFF55;
-            case 'f' -> 0xFFFFFF;
-            default -> -1;
-        };
-    }
-
-    private static String toPlainString(List<StyledChar> chars) {
-        StringBuilder sb = new StringBuilder(chars.size());
-        for (StyledChar sc : chars) {
-            sb.appendCodePoint(sc.cp);
-        }
-        return sb.toString();
-    }
-
-    private static void removeUsername(List<StyledChar> chars, String username) {
-        if (chars.isEmpty() || username.isEmpty()) return;
-        String target = username.toLowerCase(Locale.ROOT);
-        int tLen = target.length();
-        for (int i = 0; i <= chars.size() - tLen; i++) {
-            boolean match = true;
-            for (int j = 0; j < tLen; j++) {
-                int cp = chars.get(i + j).cp;
-                if (cp > 127 || Character.toLowerCase((char) cp) != target.charAt(j)) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                chars.subList(i, i + tLen).clear();
-                return;
-            }
-        }
-    }
-
-    private static RankMatch matchIcons(List<StyledChar> chars,
-                                        boolean doRedPink, boolean doPurple, boolean doGreen, boolean doGold) {
-        RankMatch best = null;
-        for (StyledChar sc : chars) {
-            if (!isIconCandidate(sc.cp)) continue;
-
-            RankMatch candidate = null;
-            if (CUSTOM_ICON_CODES.contains(sc.cp)) {
-                candidate = new RankMatch("ICON", 70, Tier.HIGH);
-            } else if (sc.rgb >= 0) {
-                candidate = classifyIconColor(sc.rgb, doRedPink, doPurple, doGreen, doGold);
-            }
-
-            if (candidate != null && (best == null || candidate.priority > best.priority)) {
-                best = candidate;
-            }
-        }
-        return best;
-    }
-
-    private static RankMatch classifyIconColor(int rgb,
-                                               boolean doRedPink, boolean doPurple, boolean doGreen, boolean doGold) {
-        int r = (rgb >> 16) & 0xFF;
-        int g = (rgb >> 8) & 0xFF;
-        int b = rgb & 0xFF;
-
-        int max = Math.max(r, Math.max(g, b));
-        int min = Math.min(r, Math.min(g, b));
-        int delta = max - min;
-        if (max == 0 || delta == 0) return null;
-
-        float val = max / 255.0f;
-        float sat = delta / (float) max;
-        if (val < 0.25f || sat < 0.30f) return null;
-
-        float hue;
-        if (max == r) {
-            hue = 60.0f * (((g - b) / (float) delta + 6.0f) % 6.0f);
-        } else if (max == g) {
-            hue = 60.0f * (((b - r) / (float) delta) + 2.0f);
-        } else {
-            hue = 60.0f * (((r - g) / (float) delta) + 4.0f);
-        }
-
-        if (doRedPink && (hue >= 318.0f || hue <= 20.0f)) {
-            return new RankMatch("RED", 75, Tier.HIGH);
-        }
-        if (doPurple && hue >= 258.0f && hue < 318.0f) {
-            return new RankMatch("PURPLE", 65, Tier.BUILDER);
-        }
-        if (doGold && hue > 20.0f && hue <= 70.0f) {
-            return new RankMatch("GOLD", 55, Tier.MOD);
-        }
-        if (doGreen && hue >= 85.0f && hue <= 175.0f) {
-            return new RankMatch("GREEN", 45, Tier.HELPER);
-        }
-        return null;
-    }
-
-    private static boolean isIconCandidate(int cp) {
-        if (CUSTOM_ICON_CODES.contains(cp)) return true;
-        if (cp <= 0x7F) return false;
-        if (isSmallCaps(cp)) return false;
-        if (Character.isWhitespace(cp) || Character.isLetterOrDigit(cp)) return false;
-
-        int type = Character.getType(cp);
-        if (type == Character.CONTROL || type == Character.FORMAT
-                || type == Character.NON_SPACING_MARK || type == Character.SPACE_SEPARATOR) {
-            return false;
-        }
-        return type == Character.PRIVATE_USE
-                || type == Character.OTHER_SYMBOL
-                || type == Character.MATH_SYMBOL
-                || (cp >= 0x25A0 && cp <= 0x27BF)
-                || (cp >= 0x2B00 && cp <= 0x2BFF);
-    }
-
-    private static String formatIconDump(List<StyledChar> chars) {
+    private static String buildRightLabel(HudRow row, long now, boolean incRank, boolean incPing) {
         StringBuilder sb = new StringBuilder();
-        for (StyledChar sc : chars) {
-            if (!isIconCandidate(sc.cp)) continue;
-            if (!sb.isEmpty()) sb.append(", ");
-            sb.append(String.format(Locale.ROOT, "U+%04X", sc.cp));
-            if (sc.rgb >= 0) {
-                sb.append(String.format(Locale.ROOT, " (#%06X)", sc.rgb));
-            } else {
-                sb.append(" (no-color)");
-            }
+        if (row.nearby) {
+            sb.append(Math.round(row.distance)).append("m");
+        } else if (row.watching) {
+            sb.append(formatAge(now - row.watchingSince));
+        } else if (row.inRegion) {
+            sb.append("REGION");
+        }
+
+        if (row.presence == Presence.VANISHED) {
+            appendSep(sb, "VANISH");
+        } else if (row.presence == Presence.SPECTATOR) {
+            appendSep(sb, "SPEC");
+        } else if (incRank && !row.rank.isEmpty()) {
+            appendSep(sb, row.rank);
+        }
+
+        if (incPing && row.ping >= 0) {
+            appendSep(sb, row.ping + "ms");
         }
         return sb.toString();
     }
 
-    private static RankMatch matchRank(String text, boolean includeBuilders) {
-        if (containsAny(text, "co-owner", "co owner", "founder", "owner")) {
-            return new RankMatch("OWNER", 100, Tier.HIGH);
-        }
-        if (containsAny(text, "manager", "mgr", "director", "executive")) {
-            return new RankMatch("MANAGER", 90, Tier.HIGH);
-        }
-        if (containsAny(text, "head admin", "head-admin", "sr admin", "sr.admin", "senior admin", "administrator", "admin")) {
-            return new RankMatch("ADMIN", 85, Tier.HIGH);
-        }
-        if (containsAny(text, "lead dev", "developer", "dev")) {
-            return new RankMatch("DEV", 80, Tier.HIGH);
-        }
-        if (containsAny(text, "head mod", "head-mod", "sr mod", "sr.mod", "senior mod", "srmod")) {
-            return new RankMatch("SR MOD", 70, Tier.MOD);
-        }
-        if (containsAny(text, "moderator", "mod")) {
-            return new RankMatch("MOD", 60, Tier.MOD);
-        }
-        if (containsAny(text, "jr mod", "jr.mod", "jrmod", "trial mod", "t-mod")) {
-            return new RankMatch("JR MOD", 50, Tier.MOD);
-        }
-        if (containsAny(text, "sr helper", "trial helper", "t-helper", "helper", "support")) {
-            return new RankMatch("HELPER", 40, Tier.HELPER);
-        }
-        if (containsAny(text, "staff", "gamemaster", "enforcer", "warden", "operator")) {
-            return new RankMatch("STAFF", 35, Tier.HELPER);
-        }
-        if (includeBuilders && containsAny(text, "build team", "builder")) {
-            return new RankMatch("BUILDER", 20, Tier.BUILDER);
-        }
-        return null;
+    private static void appendSep(StringBuilder sb, String part) {
+        if (!sb.isEmpty()) sb.append(" ");
+        sb.append(part);
     }
 
-    private static boolean containsAny(String text, String... tokens) {
-        for (String token : tokens) {
-            if (containsToken(text, token)) return true;
-        }
-        return false;
-    }
-
-    private static boolean containsToken(String text, String token) {
-        int from = 0;
-        int len = token.length();
-        while (true) {
-            int idx = text.indexOf(token, from);
-            if (idx < 0) return false;
-            boolean startOk = idx == 0 || !isAsciiLetter(text.charAt(idx - 1));
-            int end = idx + len;
-            boolean endOk = end == text.length() || !isAsciiLetter(text.charAt(end));
-            if (startOk && endOk) return true;
-            from = idx + 1;
-        }
-    }
-
-    private static boolean isAsciiLetter(char c) {
-        return c >= 'a' && c <= 'z';
-    }
-
-    private static char foldChar(int cp) {
-        if (cp > 0xFFFF) return 0;
-        char c = Character.toLowerCase((char) cp);
-        return switch (c) {
-            case '\u1D00' -> 'a';
-            case '\u0299' -> 'b';
-            case '\u1D04' -> 'c';
-            case '\u1D05' -> 'd';
-            case '\u1D07' -> 'e';
-            case '\uA730' -> 'f';
-            case '\u0262' -> 'g';
-            case '\u029C' -> 'h';
-            case '\u026A' -> 'i';
-            case '\u1D0A' -> 'j';
-            case '\u1D0B' -> 'k';
-            case '\u029F' -> 'l';
-            case '\u1D0D' -> 'm';
-            case '\u0274' -> 'n';
-            case '\u1D0F' -> 'o';
-            case '\u1D18' -> 'p';
-            case '\u0280' -> 'r';
-            case '\uA731' -> 's';
-            case '\u1D1B' -> 't';
-            case '\u1D1C' -> 'u';
-            case '\u1D20' -> 'v';
-            case '\u1D21' -> 'w';
-            case '\u028F' -> 'y';
-            case '\u1D22' -> 'z';
-            default -> c;
-        };
-    }
-
-    private static boolean isSmallCaps(int cp) {
-        if (cp > 0xFFFF) return false;
-        char lower = Character.toLowerCase((char) cp);
-        return foldChar(cp) != lower;
-    }
-
-    private static String foldSmallCaps(String raw) {
-        if (raw == null || raw.isEmpty()) return "";
-        StringBuilder sb = new StringBuilder(raw.length());
-        for (int i = 0; i < raw.length(); ) {
-            int cp = raw.codePointAt(i);
-            if (cp <= 0xFFFF) {
-                sb.append(foldChar(cp));
-            } else {
-                sb.appendCodePoint(cp);
-            }
-            i += Character.charCount(cp);
-        }
-        return sb.toString();
+    private int colorFor(HudRow row) {
+        if (row.nearby) return 0xFF000000 | (alertColor.rgb() & 0xFFFFFF);
+        if (row.inRegion) return 0xFF000000 | (regionColor.rgb() & 0xFFFFFF);
+        if (row.presence != Presence.ONLINE) return 0xFF000000 | (hiddenColor.rgb() & 0xFFFFFF);
+        return 0xFF000000 | (onlineColor.rgb() & 0xFFFFFF);
     }
 
     private static void lookupProfileMethods() {
@@ -672,6 +913,10 @@ public final class StaffListModule extends HudModule {
         if (w <= 0 || h <= 0) return;
 
         HudSnapshot snap = hudSnap;
+        long now = System.currentTimeMillis();
+        boolean incRank = showRank.get();
+        boolean incPing = showPing.get();
+
         Gfx.bubbleCard(ctx, x, y, w, h, 9, Theme.alpha(Theme.BG_SECOND, 0.88f), Theme.ELECTRIC);
         Gfx.text(ctx, "STAFF LIST", x + 10, y + 7, Theme.ELECTRIC);
         Gfx.textRight(ctx, String.valueOf(snap.totalCount), x + w - 10, y + 7, Theme.alpha(0xFFB8C7D9, 0.88f));
@@ -679,17 +924,31 @@ public final class StaffListModule extends HudModule {
 
         int ly = y + 23;
         if (snap.rows.length == 0) {
-            Gfx.text(ctx, "No staff visible", x + 10, ly, Theme.alpha(0xFFB8C7D9, 0.68f));
+            Gfx.text(ctx, "No staff online", x + 10, ly, Theme.alpha(0xFFB8C7D9, 0.68f));
             return;
         }
 
+        int flashRgb = alertColor.rgb() & 0xFFFFFF;
         for (int i = 0; i < snap.rows.length; i++) {
             HudRow row = snap.rows[i];
-            int col = colorOf(row.tier);
+            int col = colorFor(row);
+
+            float alertLvl = row.highlightUntil > now
+                    ? Math.min(1.0f, (row.highlightUntil - now) / (float) ALERT_HIGHLIGHT_MS)
+                    : 0.0f;
+            if (alertLvl > 0.0f) {
+                Gfx.rect(ctx, x + 6, ly - 1, w - 12, 10, Theme.alpha(0xFF000000 | flashRgb, 0.24f * alertLvl));
+            }
+
             Gfx.rect(ctx, x + 10, ly + 1, 2, 7, col);
-            Gfx.text(ctx, row.left, x + 16, ly, row.nearby ? Theme.WHITE : Theme.alpha(0xFFE6EDF5, 0.90f));
-            if (!row.right.isEmpty()) {
-                Gfx.textRight(ctx, row.right, x + w - 10, ly, row.nearby ? col : Theme.alpha(0xFFB8C7D9, 0.80f));
+            Gfx.text(ctx, row.name, x + 16, ly, (row.nearby || alertLvl > 0.0f) ? Theme.WHITE : Theme.alpha(0xFFE6EDF5, 0.90f));
+
+            String right = buildRightLabel(row, now, incRank, incPing);
+            if (!right.isEmpty()) {
+                int rightCol = (row.nearby || row.inRegion || row.presence != Presence.ONLINE)
+                        ? col
+                        : Theme.alpha(0xFFB8C7D9, 0.80f);
+                Gfx.textRight(ctx, right, x + w - 10, ly, rightCol);
             }
             ly += 12;
         }
