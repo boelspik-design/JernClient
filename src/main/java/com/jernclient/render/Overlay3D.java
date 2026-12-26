@@ -12,9 +12,8 @@ import net.minecraft.world.RaycastContext;
 import net.minecraft.world.World;
 
 /**
- * Draws 3D boxes, translucent fills, glow halos, floating labels, and smooth tracers as a 2D overlay
- * using camera-space projection, 3D near-plane + 2D Liang-Barsky viewport clipping, F5 pullback support,
- * and zero per-box allocations.
+ * Draws true 3D shaded faces, clipped wireframe boxes, glow halos, clamped labels,
+ * and smooth tracers as a 2D overlay with F5 pullback and zero per-box allocations.
  */
 public final class Overlay3D {
     private static final double NEAR = 0.1;
@@ -24,6 +23,15 @@ public final class Overlay3D {
             {4, 5}, {5, 6}, {6, 7}, {7, 4},
             {0, 4}, {1, 5}, {2, 6}, {3, 7}
     };
+    private static final int[][] FACES = {
+            {0, 1, 2, 3}, // 0: -Y (bottom)
+            {4, 5, 6, 7}, // 1: +Y (top)
+            {0, 1, 5, 4}, // 2: -Z (north)
+            {3, 2, 6, 7}, // 3: +Z (south)
+            {0, 3, 7, 4}, // 4: -X (west)
+            {1, 2, 6, 5}  // 5: +X (east)
+    };
+    private static final float[] FACE_SHADE = {0.72f, 1.00f, 0.88f, 0.88f, 0.80f, 0.80f};
 
     private final DrawContext ctx;
     private final double cx, cy, cz;
@@ -37,6 +45,13 @@ public final class Overlay3D {
     private final double[] pz8 = new double[8];
     private final double[] sx8 = new double[8];
     private final double[] sy8 = new double[8];
+
+    // Reusable buffers for near-plane polygon clipping & scanline face fill
+    private final double[] clipX = new double[8];
+    private final double[] clipY = new double[8];
+    private final double[] clipZ = new double[8];
+    private final double[] polyX = new double[8];
+    private final double[] polyY = new double[8];
 
     private Overlay3D(DrawContext ctx, Vec3d pos, float yawDeg, float pitchDeg, double fovDeg, int w, int h) {
         this.ctx = ctx;
@@ -209,6 +224,102 @@ public final class Overlay3D {
         clipAndDraw2D(sx0, sy0, sx1, sy1, color, thick);
     }
 
+    /** Clips a 4-vertex cube face to the camera near plane and fills the exact projected 3D quad. */
+    private void fillClippedFace(int[] face, int color) {
+        if (((color >>> 24) & 0xFF) < 2) return;
+
+        int n = 0;
+        int prev = face[3];
+        double pxP = px8[prev], pyP = py8[prev], pzP = pz8[prev];
+        boolean prevIn = pzP >= NEAR;
+
+        for (int i = 0; i < 4; i++) {
+            int curr = face[i];
+            double pxC = px8[curr], pyC = py8[curr], pzC = pz8[curr];
+            boolean currIn = pzC >= NEAR;
+
+            if (currIn) {
+                if (!prevIn) {
+                    double t = (NEAR - pzP) / (pzC - pzP);
+                    clipX[n] = pxP + (pxC - pxP) * t;
+                    clipY[n] = pyP + (pyC - pyP) * t;
+                    clipZ[n] = NEAR;
+                    n++;
+                }
+                clipX[n] = pxC;
+                clipY[n] = pyC;
+                clipZ[n] = pzC;
+                n++;
+            } else if (prevIn) {
+                double t = (NEAR - pzP) / (pzC - pzP);
+                clipX[n] = pxP + (pxC - pxP) * t;
+                clipY[n] = pyP + (pyC - pyP) * t;
+                clipZ[n] = NEAR;
+                n++;
+            }
+
+            prev = curr;
+            pxP = pxC;
+            pyP = pyC;
+            pzP = pzC;
+            prevIn = currIn;
+        }
+
+        if (n < 3) return;
+
+        double minX = Double.POSITIVE_INFINITY, maxX = Double.NEGATIVE_INFINITY;
+        double minY = Double.POSITIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY;
+        for (int i = 0; i < n; i++) {
+            double sx = (clipX[i] / clipZ[i] * invTanHalfAspect * 0.5 + 0.5) * w;
+            double sy = (0.5 - clipY[i] / clipZ[i] * invTanHalf * 0.5) * h;
+            if (!finite(sx) || !finite(sy)) return;
+            polyX[i] = sx;
+            polyY[i] = sy;
+            if (sx < minX) minX = sx;
+            if (sx > maxX) maxX = sx;
+            if (sy < minY) minY = sy;
+            if (sy > maxY) maxY = sy;
+        }
+
+        if (maxX <= 0.0 || minX >= w || maxY <= 0.0 || minY >= h) return;
+
+        // Fast path for tiny distant cubes
+        if ((maxX - minX) < 3.0 && (maxY - minY) < 3.0) {
+            int fx0 = Math.max(0, (int) Math.floor(minX));
+            int fy0 = Math.max(0, (int) Math.floor(minY));
+            int fw = Math.min(w, (int) Math.ceil(maxX)) - fx0;
+            int fh = Math.min(h, (int) Math.ceil(maxY)) - fy0;
+            if (fw > 0 && fh > 0) Gfx.rect(ctx, fx0, fy0, fw, fh, color);
+            return;
+        }
+
+        // Exact half-open scanline fill (zero seams and zero double-blended overlaps between faces)
+        int yStart = Math.max(0, (int) Math.ceil(minY - 0.5));
+        int yEnd = Math.min(h - 1, (int) Math.floor(maxY - 0.5));
+        for (int y = yStart; y <= yEnd; y++) {
+            double yc = y + 0.5;
+            double xL = Double.POSITIVE_INFINITY;
+            double xR = Double.NEGATIVE_INFINITY;
+            int j = n - 1;
+            for (int i = 0; i < n; i++) {
+                double yi = polyY[i], yj = polyY[j];
+                if ((yi <= yc && yj > yc) || (yj <= yc && yi > yc)) {
+                    double xi = polyX[i] + (yc - yi) / (yj - yi) * (polyX[j] - polyX[i]);
+                    if (xi < xL) xL = xi;
+                    if (xi > xR) xR = xi;
+                }
+                j = i;
+            }
+            if (xR > xL) {
+                int ix0 = Math.max(0, (int) Math.ceil(xL - 0.5));
+                int ix1 = Math.min(w, (int) Math.ceil(xR - 0.5));
+                if (ix1 > ix0) {
+                    Gfx.rect(ctx, ix0, y, ix1 - ix0, 1, color);
+                }
+            }
+        }
+    }
+
     public void line3(double x0, double y0, double z0, double x1, double y1, double z1, int color, int thick) {
         line3(x0, y0, z0, x1, y1, z1, color, (float) thick);
     }
@@ -231,7 +342,7 @@ public final class Overlay3D {
         blockEsp(bx, by, bz, fill, outline, false, 1.0f, fillColor, outlineColor, thick);
     }
 
-    /** Full ESP box: translucent fill + optional glow halo + scaled outline in a single projection pass. */
+    /** Full ESP box: true perspective 3D shaded faces + optional glow halo + clipped outline in one pass. */
     public void blockEsp(int bx, int by, int bz, boolean fill, boolean outline, boolean glow, float size,
                          int fillColor, int outlineColor, int thick) {
         double pad = (1.0 - size) * 0.5;
@@ -292,19 +403,26 @@ public final class Overlay3D {
         if (!anyIn) return;
         if (allIn && (maxX < -2 || minX > w + 2 || maxY < -2 || minY > h + 2)) return;
 
-        if (fill && allIn && ((fillColor >>> 24) & 0xFF) > 0 && (maxX - minX) < w && (maxY - minY) < h) {
-            int fx0 = Math.max(0, (int) Math.floor(minX));
-            int fy0 = Math.max(0, (int) Math.floor(minY));
-            int fw = Math.min(w, (int) Math.ceil(maxX)) - fx0;
-            int fh = Math.min(h, (int) Math.ceil(maxY)) - fy0;
-            if (fw > 1 && fh > 1) {
-                Gfx.rect(ctx, fx0, fy0, fw, fh, fillColor);
+        // Draw only front-facing 3D cube faces (works even when partially behind the near plane)
+        if (fill && ((fillColor >>> 24) & 0xFF) >= 2) {
+            boolean[] front = {
+                    dy0 > 0.0, // -Y bottom
+                    dy1 < 0.0, // +Y top
+                    dz0 > 0.0, // -Z north
+                    dz1 < 0.0, // +Z south
+                    dx0 > 0.0, // -X west
+                    dx1 < 0.0  // +X east
+            };
+            for (int f = 0; f < 6; f++) {
+                if (front[f]) {
+                    fillClippedFace(FACES[f], Theme.alpha(fillColor, FACE_SHADE[f]));
+                }
             }
         }
 
         if (outline && ((outlineColor >>> 24) & 0xFF) >= 2) {
-            int haloColor = glow ? Theme.alpha(outlineColor, ((outlineColor >>> 24) / 255f) * 0.18f) : 0;
-            float glowThick = Math.max(thick + 2, thick * 3);
+            int haloColor = glow ? Theme.alpha(outlineColor, ((outlineColor >>> 24) / 255f) * 0.16f) : 0;
+            float glowThick = Math.max(thick + 2, thick * 2.5f);
 
             for (int[] e : EDGES) {
                 int a = e[0], b = e[1];
@@ -319,16 +437,18 @@ public final class Overlay3D {
         }
     }
 
-    /** Crisp floating label centered above a world coordinate (theme-aware in Jern Cleen). */
+    /** Crisp floating label clamped cleanly inside the viewport so edges never slice off text. */
     public void label(String text, double x, double y, double z, int textColor, float alpha) {
         if (alpha <= 0.04f || text == null || text.isEmpty()) return;
         double[] p = project(x, y, z);
         if (p[2] <= NEAR || !finite(p[0]) || !finite(p[1])) return;
-        if (p[0] < -40 || p[0] > w + 40 || p[1] < -20 || p[1] > h + 20) return;
+        if (p[0] < -4 || p[0] > w + 4 || p[1] < -4 || p[1] > h + 4) return;
 
         int tw = Gfx.width(text);
-        int lx = (int) Math.round(p[0]) - tw / 2;
-        int ly = (int) Math.round(p[1]) - 10;
+        int maxLx = Math.max(4, w - tw - 4);
+        int maxLy = Math.max(4, h - 12);
+        int lx = Math.max(4, Math.min(maxLx, (int) Math.round(p[0]) - tw / 2));
+        int ly = Math.max(4, Math.min(maxLy, (int) Math.round(p[1]) - 10));
 
         float b = Theme.blend();
         Gfx.roundRect(ctx, lx - 3, ly - 2, tw + 6, 11, 3, Theme.alpha(Theme.BG_SECOND, (0.72f + 0.18f * b) * alpha));
