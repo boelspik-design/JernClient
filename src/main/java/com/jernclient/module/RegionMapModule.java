@@ -130,9 +130,9 @@ public final class RegionMapModule extends HudModule {
         int mx0 = x + 6;
         int my0 = y + 6;
 
-        // Soft rounded dark card background
-        Gfx.roundRect(ctx, x, y, w, h, 8, 0xE810141A);
-        Gfx.roundRect(ctx, x - 1, y - 1, w + 2, h + 2, 9, Theme.alpha(Theme.BORDER, 0.35f));
+        // Theme-aware card (fixes the solid BORDER overlay that was washing out the background)
+        float bgAlpha = 0.84f + 0.12f * Theme.blend();
+        Gfx.bubbleCard(ctx, x, y, w, h, 8, Theme.cardBg(bgAlpha), Theme.ELECTRIC);
 
         double px = mc.player != null ? mc.player.getX() : 0;
         double pz = mc.player != null ? mc.player.getZ() : 0;
@@ -144,8 +144,8 @@ public final class RegionMapModule extends HudModule {
         String activeRegionLabel = "Unknown";
         boolean drawNums = showNumbers.get() && cs >= 3;
 
-        // Subtle rounded outer frame behind map
-        Gfx.roundRect(ctx, mx0 - 1, my0 - 1, ms + 2, ms + 2, 4, 0xFF0A0D12);
+        // Subtle dark outer frame behind map
+        Gfx.roundRect(ctx, mx0 - 1, my0 - 1, ms + 2, ms + 2, 4, 0xFF000000 | (Theme.BG_MAIN & 0xFFFFFF));
 
         // Draw every exact goliath rectangle with subtle dividers & centered numbers
         for (int region = 0; region < GOLIATHS.length; region++) {
@@ -187,19 +187,19 @@ public final class RegionMapModule extends HudModule {
 
         // Coordinate & Region readout
         int textY = my0 + ms + 7;
-        Gfx.text(ctx, "Coordinate", x + 8, textY, Theme.alpha(0xFFB8C7D9, 0.70f));
+        Gfx.text(ctx, "Coordinate", x + 8, textY, Theme.MUTED);
         Gfx.textRight(ctx, String.format(Locale.ROOT, "%d, %d", (int) Math.floor(px), (int) Math.floor(pz)),
                 x + w - 8, textY, Theme.WHITE);
 
         textY += 12;
-        Gfx.text(ctx, "Region", x + 8, textY, Theme.alpha(0xFFB8C7D9, 0.70f));
+        Gfx.text(ctx, "Region", x + 8, textY, Theme.MUTED);
         Gfx.textRight(ctx, activeRegionLabel, x + w - 8, textY, Theme.WHITE);
 
         // Legend with rounded color swatches
         textY += 15;
         for (int region : LEGEND_ORDER) {
             Gfx.roundRect(ctx, x + 8, textY + 1, 7, 7, 2, REGION_COLORS[region]);
-            Gfx.text(ctx, REGIONS[region], x + 19, textY, Theme.alpha(0xFFFFFFFF, 0.92f));
+            Gfx.text(ctx, REGIONS[region], x + 19, textY, Theme.alpha(Theme.WHITE, 0.94f));
             textY += 11;
         }
     }
