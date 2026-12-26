@@ -60,11 +60,11 @@ public final class Theme {
             0xFFFFFFFF, 0xFF02060D, true
     );
 
-    // Jern Cleen — matte obsidian bases, balanced gray selected fills, crisp mid-silver outlines
+    // Jern Cleen — solid matte obsidian bases, light-gray selected fills, crisp white-gray outlines
     private static final Palette CLEEN_PALETTE = new Palette(
-            0xFF09090C, 0xFF0B0B0F, 0xFF111115, 0xFF2A2A32,
-            0xFF484854, 0xFFFFFFFF, 0xFFE8E8F0,
-            0xFFFFFFFF, 0xFFDCDCE6, 0xFFA0A0AC, 0xFF6B6B76,
+            0xFF09090C, 0xFF0B0B0F, 0xFF111115, 0xFF42424C,
+            0xFF70707C, 0xFFFFFFFF, 0xFFE8E8F0,
+            0xFFFFFFFF, 0xFFDCDCE6, 0xFFA0A0AC, 0xFFCFCFD9,
             0x00FFFFFF, 0x7A000000, false
     );
 
@@ -312,7 +312,7 @@ public final class Theme {
         return alpha(BG_SECOND, opacityScale);
     }
 
-    /** Crisp mid-silver border in Jern Cleen, glowing electric accent border in Jern Electric. */
+    /** Crisp white-gray border in Jern Cleen, glowing electric accent border in Jern Electric. */
     public static int cardBorder() {
         if (animating) stepAnimation();
         return lerp(alpha(ELECTRIC, 0.72f), alpha(BORDER, 0.90f), themeBlend);
