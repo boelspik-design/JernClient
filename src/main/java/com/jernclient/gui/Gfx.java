@@ -18,8 +18,9 @@ public final class Gfx {
     private static final Identifier LOGO_32 = Identifier.of("jernclient", "textures/gui/logo_32.png");
     private static final Identifier LOGO_16 = Identifier.of("jernclient", "textures/gui/logo_16.png");
 
-    // Subtle neutral rim for matte-obsidian cards in Jern Cleen (stays crisp over snow and stone)
-    private static final int CLEEN_RIM = 0x26FFFFFF;
+    // Crisp white-gray rims for matte-obsidian cards and active pills in Jern Cleen
+    private static final int CLEEN_RIM = 0xA8FFFFFF;
+    private static final int CLEEN_PILL_RIM = 0xD9FFFFFF;
     private static final Style BOLD_STYLE = Style.EMPTY.withBold(true);
 
     private Gfx() {}
@@ -196,7 +197,7 @@ public final class Gfx {
         }
     }
 
-    /** Glossy pill in Jern Electric; flat matte rounded button with a hairline rim in Jern Cleen. */
+    /** Glossy pill in Jern Electric; flat matte rounded button with a crisp white rim in Jern Cleen. */
     public static void bubblePill(DrawContext c, int x, int y, int w, int h, int color, float glowAlpha) {
         float b = Theme.blend();
         float elec = 1f - b;
@@ -209,7 +210,7 @@ public final class Gfx {
         roundRect(c, x, y, w, h, r, color);
 
         if (b > 0.02f) {
-            roundBorder(c, x, y, w, h, r, Theme.alpha(CLEEN_RIM, b));
+            roundBorder(c, x, y, w, h, r, Theme.alpha(CLEEN_PILL_RIM, b));
         }
 
         if (elec > 0.02f) {
@@ -219,7 +220,7 @@ public final class Gfx {
         }
     }
 
-    /** Cushioned glossy card in Jern Electric; opaque matte obsidian card with 1px rim in Jern Cleen. */
+    /** Cushioned glossy card in Jern Electric; opaque matte obsidian card with a crisp white-gray rim in Jern Cleen. */
     public static void bubbleCard(DrawContext c, int x, int y, int w, int h, int r, int bgColor, int accentColor) {
         float b = Theme.blend();
         float elec = 1f - b;
@@ -249,7 +250,7 @@ public final class Gfx {
         }
         roundRect(c, x, y, w, h, effR, fillColor);
 
-        // Razor-thin neutral hairline border in Cleen
+        // Crisp white-gray hairline border in Cleen
         if (b > 0.02f) {
             roundBorder(c, x, y, w, h, effR, Theme.alpha(CLEEN_RIM, b));
         }
