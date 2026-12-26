@@ -48,6 +48,7 @@ public final class ModuleManager {
         register(new JumpCirclesModule());
         register(new LowHealthModule());
         register(new StaffListModule());
+        register(new ThemeModule());
         // Misc
         register(new FreecamModule());
         // Movement
