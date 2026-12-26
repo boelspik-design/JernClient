@@ -19,8 +19,8 @@ public final class Gfx {
     private static final Identifier LOGO_16 = Identifier.of("jernclient", "textures/gui/logo_16.png");
 
     // Crisp white-gray rims for matte-obsidian cards and active pills in Jern Cleen
-    private static final int CLEEN_RIM = 0xA8FFFFFF;
-    private static final int CLEEN_PILL_RIM = 0xD9FFFFFF;
+    private static final int CLEEN_RIM = 0x78FFFFFF;
+    private static final int CLEEN_PILL_RIM = 0xB8FFFFFF;
     private static final Style BOLD_STYLE = Style.EMPTY.withBold(true);
 
     private Gfx() {}
