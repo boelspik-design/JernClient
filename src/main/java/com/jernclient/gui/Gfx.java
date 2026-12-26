@@ -7,13 +7,16 @@ import net.minecraft.util.Identifier;
 
 /**
  * Thin drawing layer with fast anti-aliased lines, smooth SDF rounded rectangles,
- * and bubbly glossy card/pill helpers.
+ * and theme-aware card/pill helpers (bubbly glass in Jern Electric, matte obsidian in Jern Cleen).
  */
 public final class Gfx {
     private static final Identifier LOGO_256 = Identifier.of("jernclient", "textures/gui/logo_256.png");
     private static final Identifier LOGO_64 = Identifier.of("jernclient", "textures/gui/logo_64.png");
     private static final Identifier LOGO_32 = Identifier.of("jernclient", "textures/gui/logo_32.png");
     private static final Identifier LOGO_16 = Identifier.of("jernclient", "textures/gui/logo_16.png");
+
+    // Subtle neutral rim for matte-obsidian cards in Jern Cleen (stays crisp over snow and stone)
+    private static final int CLEEN_RIM = 0x24FFFFFF;
 
     private Gfx() {}
 
@@ -36,16 +39,20 @@ public final class Gfx {
         rect(c, x + w - 1, y + 1, 1, h - 2, color);
     }
 
-    /** Controlled two-step outer glow. */
+    /** Controlled two-step outer glow (fades out cleanly in Jern Cleen). */
     public static void glow(DrawContext c, int x, int y, int w, int h, int color) {
-        border(c, x - 2, y - 2, w + 4, h + 4, Theme.alpha(color, 0.07f));
-        border(c, x - 1, y - 1, w + 2, h + 2, Theme.alpha(color, 0.16f));
+        float elec = 1f - Theme.blend();
+        if (elec <= 0.02f) return;
+        border(c, x - 2, y - 2, w + 4, h + 4, Theme.alpha(color, 0.07f * elec));
+        border(c, x - 1, y - 1, w + 2, h + 2, Theme.alpha(color, 0.16f * elec));
     }
 
-    /** Soft two-step rounded outer glow for bubbly cards and pills. */
+    /** Soft two-step rounded outer glow (fades out cleanly in Jern Cleen). */
     public static void roundGlow(DrawContext c, int x, int y, int w, int h, int r, int color) {
-        roundRect(c, x - 2, y - 2, w + 4, h + 4, r + 2, Theme.alpha(color, 0.09f));
-        roundRect(c, x - 1, y - 1, w + 2, h + 2, r + 1, Theme.alpha(color, 0.18f));
+        float elec = 1f - Theme.blend();
+        if (elec <= 0.02f) return;
+        roundRect(c, x - 2, y - 2, w + 4, h + 4, r + 2, Theme.alpha(color, 0.09f * elec));
+        roundRect(c, x - 1, y - 1, w + 2, h + 2, r + 1, Theme.alpha(color, 0.18f * elec));
     }
 
     public static int width(String s) {
@@ -116,33 +123,97 @@ public final class Gfx {
         }
     }
 
-    /** Soft vertical gradient rounded pill with a cushioned top sheen. */
+    /** Crisp 1px anti-aliased rounded hairline border (falls back to border() when r == 0). */
+    public static void roundBorder(DrawContext c, int x, int y, int w, int h, int r, int color) {
+        if (w <= 0 || h <= 0 || ((color >>> 24) & 0xFF) == 0) return;
+        r = Math.max(0, Math.min(r, Math.min(w, h) / 2));
+        if (r == 0) { border(c, x, y, w, h, color); return; }
+
+        int spanW = w - 2 * r;
+        if (spanW > 0) {
+            rect(c, x + r, y, spanW, 1, color);
+            rect(c, x + r, y + h - 1, spanW, 1, color);
+        }
+        int spanH = h - 2 * r;
+        if (spanH > 0) {
+            rect(c, x, y + r, 1, spanH, color);
+            rect(c, x + w - 1, y + r, 1, spanH, color);
+        }
+
+        for (int py = 0; py < r; py++) {
+            double dy = r - (py + 0.5);
+            for (int px = 0; px < r; px++) {
+                double dx = r - (px + 0.5);
+                double dist = Math.hypot(dx, dy) - r;
+                double cov = 1.0 - Math.abs(dist + 0.5);
+                if (cov > 0.04) {
+                    int ec = withAlpha(color, cov);
+                    int lx = x + px;
+                    int rx = x + w - 1 - px;
+                    int ty = y + py;
+                    int by = y + h - 1 - py;
+                    c.fill(lx, ty, lx + 1, ty + 1, ec);
+                    c.fill(rx, ty, rx + 1, ty + 1, ec);
+                    c.fill(lx, by, lx + 1, by + 1, ec);
+                    c.fill(rx, by, rx + 1, by + 1, ec);
+                }
+            }
+        }
+    }
+
+    /** Glossy pill in Jern Electric; flat matte rounded button with a hairline rim in Jern Cleen. */
     public static void bubblePill(DrawContext c, int x, int y, int w, int h, int color, float glowAlpha) {
-        int r = h / 2;
-        if (glowAlpha > 0.01f) {
-            roundRect(c, x - 3, y - 2, w + 6, h + 4, r + 2, Theme.alpha(color, glowAlpha * 0.45f));
-            roundRect(c, x - 1, y - 1, w + 2, h + 2, r + 1, Theme.alpha(color, glowAlpha));
+        float b = Theme.blend();
+        float elec = 1f - b;
+        int r = Math.round(Theme.cornerRadius(h / 2f, Math.min(h / 2f, 5f)));
+
+        if (glowAlpha > 0.01f && elec > 0.02f) {
+            roundRect(c, x - 3, y - 2, w + 6, h + 4, r + 2, Theme.alpha(color, glowAlpha * 0.45f * elec));
+            roundRect(c, x - 1, y - 1, w + 2, h + 2, r + 1, Theme.alpha(color, glowAlpha * elec));
         }
         roundRect(c, x, y, w, h, r, color);
 
-        // Soft two-step gradient gloss instead of a hard flat strip
-        int glossH = Math.max(2, h / 2);
-        roundRect(c, x + 2, y + 1, Math.max(0, w - 4), glossH, r, Theme.alpha(0xFFFFFFFF, 0.14f));
-        roundRect(c, x + 5, y + 1, Math.max(0, w - 10), Math.max(1, glossH / 2), r, Theme.alpha(0xFFFFFFFF, 0.12f));
+        if (b > 0.02f) {
+            roundBorder(c, x, y, w, h, r, Theme.alpha(CLEEN_RIM, b));
+        }
+
+        if (elec > 0.02f) {
+            int glossH = Math.max(2, h / 2);
+            roundRect(c, x + 2, y + 1, Math.max(0, w - 4), glossH, r, Theme.alpha(0xFFFFFFFF, 0.14f * elec));
+            roundRect(c, x + 5, y + 1, Math.max(0, w - 10), Math.max(1, glossH / 2), r, Theme.alpha(0xFFFFFFFF, 0.12f * elec));
+        }
     }
 
-    /** Cushioned bubbly card with a soft 2-step shadow, smooth halo, and gentle top gloss. */
+    /** Cushioned glossy card in Jern Electric; flat translucent obsidian card with 1px rim in Jern Cleen. */
     public static void bubbleCard(DrawContext c, int x, int y, int w, int h, int r, int bgColor, int accentColor) {
-        // Two-step soft drop shadow
-        roundRect(c, x + 1, y + 5, w, h, r + 1, 0x26000000);
-        roundRect(c, x + 1, y + 3, w, h, r, 0x38000000);
-        // Smooth glowing outer halo
-        roundRect(c, x - 1, y - 1, w + 2, h + 2, r + 1, Theme.alpha(accentColor, 0.22f));
+        float b = Theme.blend();
+        float elec = 1f - b;
+        int effR = Math.round(Theme.cornerRadius(r, Math.min(r, 6)));
+
+        // Shadow: soft two-step bubble shadow in Electric, light tight drop in Cleen
+        if (elec > 0.02f) {
+            roundRect(c, x + 1, y + 5, w, h, effR + 1, Theme.alpha(0x26000000, elec));
+        }
+        roundRect(c, x + 1, y + Math.round(2f + elec), w, h, effR, Theme.alpha(0x30000000, 1f - b * 0.55f));
+
+        // Colored outer halo in Electric (fades completely out in Cleen)
+        if (elec > 0.02f) {
+            roundRect(c, x - 1, y - 1, w + 2, h + 2, effR + 1, Theme.alpha(accentColor, 0.22f * elec));
+        }
+
         // Main card fill
-        roundRect(c, x, y, w, h, r, bgColor);
-        // Soft curved inner sheen at the top
-        int sheenH = Math.max(4, Math.min(10, h / 4));
-        roundRect(c, x + 4, y + 1, Math.max(0, w - 8), sheenH, Math.min(r, sheenH), Theme.alpha(0xFFFFFFFF, 0.06f));
+        roundRect(c, x, y, w, h, effR, bgColor);
+
+        // Razor-thin neutral hairline border in Cleen
+        if (b > 0.02f) {
+            roundBorder(c, x, y, w, h, effR, Theme.alpha(CLEEN_RIM, b));
+        }
+
+        // Soft curved inner sheen at the top in Electric (fades completely out in Cleen)
+        if (elec > 0.02f) {
+            int sheenH = Math.max(4, Math.min(10, h / 4));
+            roundRect(c, x + 4, y + 1, Math.max(0, w - 8), sheenH, Math.min(effR, sheenH), Theme.alpha(0xFFFFFFFF, 0.06f * elec));
+        }
     }
 
     /** Thin V-shaped chevron used for collapse arrows. */
@@ -210,7 +281,6 @@ public final class Gfx {
                 int x1i = (int) Math.floor(xa);
                 int x2i = Math.max(x1i + 1, (int) Math.ceil(xb));
                 c.fill(x1i, y, x2i, y + th, color);
-                // Soften just the outer edges of the run
                 c.fill(x1i, y - 1, x2i, y, edgeColor);
                 c.fill(x1i, y + th, x2i, y + th + 1, edgeColor);
             }
@@ -227,7 +297,6 @@ public final class Gfx {
                 int y1i = (int) Math.floor(ya);
                 int y2i = Math.max(y1i + 1, (int) Math.ceil(yb));
                 c.fill(x, y1i, x + th, y2i, color);
-                // Soften just the outer edges of the run
                 c.fill(x - 1, y1i, x, y2i, edgeColor);
                 c.fill(x + th, y1i, x + th + 1, y2i, edgeColor);
             }
@@ -269,8 +338,9 @@ public final class Gfx {
         c.drawTexture(RenderPipelines.GUI_TEXTURED, tex, x, y, 0f, 0f, size, size, texSize, texSize, texSize, texSize);
     }
 
-    /** Standard bubbly translucent HUD box. */
+    /** Standard theme-aware translucent HUD box. */
     public static void hudBox(DrawContext c, int x, int y, int w, int h) {
-        bubbleCard(c, x, y, w, h, 10, Theme.alpha(Theme.BG_SECOND, 0.84f), Theme.ELECTRIC);
+        float bgAlpha = 0.84f + 0.10f * Theme.blend();
+        bubbleCard(c, x, y, w, h, 10, Theme.cardBg(bgAlpha), Theme.ELECTRIC);
     }
 }
