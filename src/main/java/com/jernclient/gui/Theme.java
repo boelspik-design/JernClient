@@ -25,6 +25,26 @@ public final class Theme {
         }
     }
 
+    public enum TextWeight {
+        THIN("Thin"),
+        THICK("Thick"),
+        BOLD("Bold");
+
+        public final String label;
+
+        TextWeight(String label) {
+            this.label = label;
+        }
+
+        public static TextWeight fromLabel(String label) {
+            if (label == null) return THICK;
+            String s = label.trim();
+            if (s.equalsIgnoreCase(BOLD.label)) return BOLD;
+            if (s.equalsIgnoreCase(THIN.label)) return THIN;
+            return THICK;
+        }
+    }
+
     private record Palette(
             int bgMain, int bgSecond, int panel, int elevated,
             int primary, int electric, int bright,
@@ -40,12 +60,12 @@ public final class Theme {
             0xFFFFFFFF, 0xFF02060D, true
     );
 
-    // Jern Cleen — translucent matte obsidian, crisp neutral whites, zero gloss or blue tint
+    // Jern Cleen — solid matte obsidian bases (avoids double-multiplying alpha in HUD modules)
     private static final Palette CLEEN_PALETTE = new Palette(
-            0xDF0A0A0D, 0xD60D0D11, 0xDE131317, 0xEA1D1D23,
-            0xFF2C2C34, 0xFFF2F2F6, 0xFFD0D0DA,
-            0xFFFFFFFF, 0xFFB8B8C4, 0xFF747480, 0xFF292931,
-            0x00FFFFFF, 0x6E000000, false
+            0xFF09090C, 0xFF0B0B0F, 0xFF111115, 0xFF1B1B21,
+            0xFF2E2E36, 0xFFF4F4F8, 0xFFD6D6E0,
+            0xFFFFFFFF, 0xFFD0D0DA, 0xFF8C8C98, 0xFF2C2C35,
+            0x00FFFFFF, 0x7A000000, false
     );
 
     private static final Object ANIM_LOCK = new Object();
@@ -71,9 +91,10 @@ public final class Theme {
 
     // Theme & transition state
     private static volatile Preset current = Preset.ELECTRIC;
+    private static volatile TextWeight textWeight = TextWeight.THICK;
     private static volatile boolean animating = false;
     private static volatile float themeBlend = 0f; // 0 = Electric, 1 = Cleen
-    private static float glassOpacity = 1.0f;
+    private static volatile float glassOpacity = 1.0f;
 
     // Animation endpoints
     private static long animStartNs;
@@ -97,6 +118,26 @@ public final class Theme {
 
     public static boolean isCleen() {
         return current == Preset.CLEEN;
+    }
+
+    public static TextWeight textWeight() {
+        return textWeight;
+    }
+
+    public static boolean cleenThickText() {
+        return textWeight != TextWeight.THIN;
+    }
+
+    public static boolean isBoldText() {
+        return textWeight == TextWeight.BOLD;
+    }
+
+    public static void setTextWeight(String label) {
+        textWeight = TextWeight.fromLabel(label);
+    }
+
+    public static void setTextWeight(TextWeight weight) {
+        textWeight = (weight == null) ? TextWeight.THICK : weight;
     }
 
     /** Continuous 0..1 blend between Jern Electric (0) and Jern Cleen (1). */
