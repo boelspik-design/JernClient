@@ -8,6 +8,7 @@ import com.jernclient.gui.Theme;
 import com.jernclient.hud.HudModule;
 import com.jernclient.render.Gate;
 import com.jernclient.render.HudOverlay;
+import com.jernclient.render.WorldProjection;
 import com.jernclient.setting.BoolSetting;
 import com.jernclient.setting.ColorSetting;
 import com.jernclient.setting.ModeSetting;
@@ -18,6 +19,7 @@ import net.minecraft.client.render.Camera;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
+import org.joml.Vector4f;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -27,22 +29,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-/** High-FPS, clustered Storage ESP with zoom-hookable projection, de-overlapped pills, and clean tracers. */
+/**
+ * High-FPS clustered Storage ESP locked directly to WorldRenderer's live matrices via WorldProjection.
+ * Features spatial clustering, depth-scaled brackets, tapered tracers, and de-overlapped pill labels.
+ */
 public final class StorageFinderModule extends HudModule implements HudOverlay {
-    private static final double NEAR = 0.15;
-    private static final long LIVE_FOV_TTL_NS = 250_000_000L;
+    private static final float NEAR_W = 0.05f;
     private static final double FOCUS_RADIUS_SQ = 42.0 * 42.0;
-
-    // Optional live FOV fed by a GameRenderer.getFov mixin (zoom mods, spyglass, sprint/speed FOV)
-    private static volatile double liveFovDeg = -1.0;
-    private static volatile long liveFovNanos = 0L;
-
-    public static void setWorldFov(double fovDeg) {
-        if (fovDeg > 0.5 && fovDeg < 175.0 && Double.isFinite(fovDeg)) {
-            liveFovDeg = fovDeg;
-            liveFovNanos = System.nanoTime();
-        }
-    }
 
     private final BoolSetting showHud = add(new BoolSetting("Show in HUD", true));
     private final NumberSetting radius = add(new NumberSetting("Radius (chunks)", 6, 1, 12, 1));
@@ -56,7 +49,7 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
     private final ModeSetting tracerOrigin = add(new ModeSetting("Tracer origin", "Bottom", "Bottom", "Crosshair", "Top"));
     private final BoolSetting hideBehind = add(new BoolSetting("Hide behind", true));
     private final NumberSetting maxTracers = add(new NumberSetting("Max tracers", 4, 0, 24, 1));
-    private final NumberSetting tracerWidth = add(new NumberSetting("Tracer width", 1, 1, 3, 1));
+    private final NumberSetting tracerWidth = add(new NumberSetting("Tracer width", 1.0, 0.8, 3.0, 0.1));
 
     private final BoolSetting showLabels = add(new BoolSetting("Show labels", true));
     private final NumberSetting maxLabels = add(new NumberSetting("Max labels", 6, 0, 16, 1));
@@ -101,7 +94,8 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
     private double lastSortX = Double.NaN, lastSortY = Double.NaN, lastSortZ = Double.NaN;
     private int tickCounter = 0;
 
-    // Reusable per-frame render scratch arrays (zero GC pressure in renderOverlay)
+    // Reusable per-frame scratch buffers (zero heap allocation in renderOverlay)
+    private final Vector4f tmpClip = new Vector4f();
     private int[] scrX = new int[64];
     private int[] scrY = new int[64];
     private int[] scrR = new int[64];
@@ -121,7 +115,7 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
 
     public StorageFinderModule() {
         super("Storage ESP",
-                "High-FPS clustered storage ESP with depth-scaled brackets, de-overlapped pills, and zoom-hookable projection.",
+                "Matrix-locked clustered storage ESP with depth-scaled brackets, tapered tracers, and de-overlapped pills.",
                 Category.BASE_FINDING, false, "Top Right", 8, 180);
     }
 
@@ -271,7 +265,6 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         int reach = Math.max(1, clusterReach.intValue());
         boolean prioVal = prioritizeValuable.get();
 
-        // Bucket filtered spots by Kind once with precomputed distance^2
         StorageScanner.Kind[] kinds = StorageScanner.Kind.values();
         @SuppressWarnings("unchecked")
         List<FilteredSpot>[] byKind = new List[kinds.length];
@@ -337,7 +330,7 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             }
         }
 
-        int w = Gfx.width("STORAGE ESP") + 40;
+        int w = Gfx.width("STORAGE ESP") + 44;
         int rows = 0;
         if (nextCounts.isEmpty()) {
             w = Math.max(w, Gfx.width("No storage nearby") + 24);
@@ -441,7 +434,56 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         }
     }
 
-    /** Fast depth-aware brackets: compact hollow dot when tiny, shadow backing only when large or focused. */
+    /** Fast clipped 2D line drawing so long tracers never exceed viewport bounds. */
+    private static void drawClipped2D(DrawContext ctx, int w, int h,
+                                      double x0, double y0, double x1, double y1, int col, float thick) {
+        if (((col >>> 24) & 0xFF) < 3) return;
+        if (!finite(x0) || !finite(y0) || !finite(x1) || !finite(y1)) return;
+        double pad = Math.max(2.0, thick + 1.0);
+        double minX = -pad, maxX = w + pad, minY = -pad, maxY = h + pad;
+        double dx = x1 - x0, dy = y1 - y0;
+        double t0 = 0.0, t1 = 1.0;
+
+        if (Math.abs(dx) < 1e-9) {
+            if (x0 < minX || x0 > maxX) return;
+        } else {
+            double r0 = (minX - x0) / dx, r1 = (maxX - x0) / dx;
+            if (dx > 0.0) { if (r0 > t0) t0 = r0; if (r1 < t1) t1 = r1; }
+            else { if (r1 > t0) t0 = r1; if (r0 < t1) t1 = r0; }
+            if (t0 > t1) return;
+        }
+        if (Math.abs(dy) < 1e-9) {
+            if (y0 < minY || y0 > maxY) return;
+        } else {
+            double r0 = (minY - y0) / dy, r1 = (maxY - y0) / dy;
+            if (dy > 0.0) { if (r0 > t0) t0 = r0; if (r1 < t1) t1 = r1; }
+            else { if (r1 > t0) t0 = r1; if (r0 < t1) t1 = r0; }
+            if (t0 > t1) return;
+        }
+        double cx0 = x0 + dx * t0, cy0 = y0 + dy * t0;
+        double cx1 = x0 + dx * t1, cy1 = y0 + dy * t1;
+        if (Math.hypot(cx1 - cx0, cy1 - cy0) < 0.6) return;
+        Gfx.smoothLine(ctx, cx0, cy0, cx1, cy1, col, thick);
+    }
+
+    /** Tapered 5-segment tracer fading gently from the origin edge to the target. */
+    private static void drawTaperedTracer(DrawContext ctx, int w, int h,
+                                          double ox, double oy, double tx, double ty,
+                                          int col, float alphaBase, float thick) {
+        if (alphaBase < 0.02f) return;
+        final int steps = 5;
+        double dx = tx - ox, dy = ty - oy;
+        for (int i = 0; i < steps; i++) {
+            float t0 = i / (float) steps;
+            float t1 = (i + 1) / (float) steps;
+            float segA = alphaBase * (0.10f + 0.90f * (t1 * t1));
+            float segW = thick * (0.65f + 0.35f * t1);
+            drawClipped2D(ctx, w, h, ox + dx * t0, oy + dy * t0, ox + dx * t1, oy + dy * t1,
+                    Theme.alpha(col, segA), segW);
+        }
+    }
+
+    /** Depth-aware brackets: compact hollow dot when tiny, shadow backing only when large or focused. */
     private static void drawBracket(DrawContext ctx, int sx, int sy, int r, int col, float alpha, boolean focused) {
         if (!focused && r <= 3) {
             int size = Math.max(4, r * 2);
@@ -485,14 +527,19 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
 
     private static void drawPill(DrawContext ctx, int px, int py, int pw, int ph,
                                  String line1, String line2, int col, float alpha, boolean focused) {
+        float rimA = focused ? 0.78f : 0.38f;
+        Gfx.roundRect(ctx, px, py, pw, ph, 4, Theme.alpha(0xFF0B0E14, (focused ? 0.92f : 0.80f) * alpha));
+        Gfx.roundBorder(ctx, px, py, pw, ph, 4, Theme.alpha(col, rimA * alpha));
+
         if (focused) {
-            Gfx.roundRect(ctx, px - 1, py - 1, pw + 2, ph + 2, 4, Theme.alpha(col, 0.42f * alpha));
-        }
-        Gfx.roundRect(ctx, px, py, pw, ph, 3, Theme.alpha(0xFF0A0E17, (focused ? 0.90f : 0.78f) * alpha));
-        Gfx.rect(ctx, px + 2, py + ph - 1, pw - 4, 1, Theme.alpha(col, (focused ? 0.85f : 0.58f) * alpha));
-        Gfx.text(ctx, line1, px + 4, py + 2, Theme.alpha(focused ? 0xFFFFFFFF : col, alpha));
-        if (focused && !line2.isEmpty()) {
-            Gfx.text(ctx, line2, px + 4, py + 12, Theme.alpha(0xFFB8C7D9, alpha * 0.92f));
+            Gfx.roundRect(ctx, px + 4, py + 5, 2, 6, 1, Theme.alpha(col, alpha));
+            Gfx.text(ctx, line1, px + 9, py + 3, Theme.alpha(0xFFFFFFFF, alpha));
+            if (!line2.isEmpty()) {
+                Gfx.text(ctx, line2, px + 9, py + 13, Theme.alpha(0xFFB8C7D9, alpha * 0.92f));
+            }
+        } else {
+            Gfx.roundRect(ctx, px + 4, py + 4, 4, 4, 2, Theme.alpha(col, alpha));
+            Gfx.text(ctx, line1, px + 11, py + 3, Theme.alpha(0xFFEAECEF, alpha));
         }
     }
 
@@ -502,39 +549,48 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         CachedSpot[] arr = renderArr;
         if (arr.length == 0) return;
 
-        Camera camera = mc.gameRenderer.getCamera();
-        if (camera == null || !camera.isReady()) return;
-        Vec3d pos = camera.getCameraPos();
-        if (!finite(pos.x) || !finite(pos.y) || !finite(pos.z)) return;
-
         int w = mc.getWindow().getScaledWidth();
         int h = mc.getWindow().getScaledHeight();
         if (w <= 0 || h <= 0) return;
 
-        double cx = pos.x, cy = pos.y, cz = pos.z;
-        double yaw = Math.toRadians(camera.getYaw());
-        double pitch = Math.toRadians(camera.getPitch());
-        double sinY = Math.sin(yaw), cosY = Math.cos(yaw);
-        double sinP = Math.sin(pitch), cosP = Math.cos(pitch);
+        boolean useMatrix = WorldProjection.isValid();
+        double cx, cy, cz;
+        double fx = 0, fy = 0, fz = 0, rx = 0, rz = 0, ux = 0, uy = 0, uz = 0;
+        double invTanHalf = 1.0, invTanHalfAspect = 1.0;
 
-        double fx = -sinY * cosP, fy = -sinP, fz = cosY * cosP;
-        double rx = -cosY, rz = -sinY;
-        double ux = -rz * fy, uy = rz * fx - rx * fz, uz = rx * fy;
+        if (useMatrix) {
+            cx = WorldProjection.camX();
+            cy = WorldProjection.camY();
+            cz = WorldProjection.camZ();
+            if (!finite(cx) || !finite(cy) || !finite(cz)) return;
+        } else {
+            Camera camera = mc.gameRenderer.getCamera();
+            if (camera == null || !camera.isReady()) return;
+            Vec3d pos = camera.getCameraPos();
+            if (!finite(pos.x) || !finite(pos.y) || !finite(pos.z)) return;
+            cx = pos.x;
+            cy = pos.y;
+            cz = pos.z;
 
-        long fovAge = System.nanoTime() - liveFovNanos;
-        double fovDeg = (liveFovDeg > 0.5 && fovAge >= 0L && fovAge < LIVE_FOV_TTL_NS)
-                ? liveFovDeg
-                : mc.options.getFov().getValue();
-        fovDeg = Math.max(1.0, Math.min(170.0, fovDeg));
-        double tanHalf = Math.tan(Math.toRadians(fovDeg) * 0.5);
-        if (tanHalf < 1e-4) return;
-        double invTanHalf = 1.0 / tanHalf;
-        double invTanHalfAspect = 1.0 / (tanHalf * (w / (double) h));
+            double yaw = Math.toRadians(camera.getYaw());
+            double pitch = Math.toRadians(camera.getPitch());
+            double sinY = Math.sin(yaw), cosY = Math.cos(yaw);
+            double sinP = Math.sin(pitch), cosP = Math.cos(pitch);
+            fx = -sinY * cosP; fy = -sinP; fz = cosY * cosP;
+            rx = -cosY; rz = -sinY;
+            ux = -rz * fy; uy = rz * fx - rx * fz; uz = rx * fy;
+
+            double fovDeg = Math.max(30.0, Math.min(130.0, mc.options.getFov().getValue()));
+            double tanHalf = Math.tan(Math.toRadians(fovDeg) * 0.5);
+            if (tanHalf < 1e-4) return;
+            invTanHalf = 1.0 / tanHalf;
+            invTanHalfAspect = 1.0 / (tanHalf * (w / (double) h));
+        }
 
         double halfW = w * 0.5, halfH = h * 0.5;
         String origin = tracerOrigin.get();
         double ox = halfW;
-        double oy = "Bottom".equals(origin) ? (h - 2) : ("Top".equals(origin) ? 2 : halfH);
+        double oy = "Bottom".equals(origin) ? (h - 2.0) : ("Top".equals(origin) ? 2.0 : halfH);
         boolean doTracers = tracers.get();
         boolean skipBehind = hideBehind.get();
         int tracerCap = maxTracers.intValue();
@@ -549,42 +605,59 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         int focusedIdx = -1;
         double bestFocusSq = FOCUS_RADIUS_SQ;
 
-        // Pass 1: project all spots and find crosshair focus without drawing anything twice
+        // Pass 1: project every cluster/spot into screen space using live clip matrix (or fallback basis)
         for (int i = 0; i < arr.length; i++) {
             CachedSpot cs = arr[i];
             double dx = cs.cx - cx, dy = cs.cy - cy, dz = cs.cz - cz;
-            double pz = dx * fx + dy * fy + dz * fz;
-            double px = dx * rx + dz * rz;
-            double py = dx * ux + dy * uy + dz * uz;
             double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
             float fade = (float) Math.max(0.32, Math.min(1.0, 1.0 - dist * invFadeDist));
-
             scrDist[i] = dist;
             scrFade[i] = fade;
-            scrBehind[i] = pz <= NEAR;
 
-            if (pz <= NEAR) {
+            float clipX, clipY, clipZ, clipW;
+            if (useMatrix) {
+                WorldProjection.toClip(cs.cx, cs.cy, cs.cz, tmpClip);
+                clipX = tmpClip.x;
+                clipY = tmpClip.y;
+                clipZ = tmpClip.z;
+                clipW = tmpClip.w;
+            } else {
+                double pz = dx * fx + dy * fy + dz * fz;
+                double px = dx * rx + dz * rz;
+                double py = dx * ux + dy * uy + dz * uz;
+                clipX = (float) (px * invTanHalfAspect);
+                clipY = (float) (py * invTanHalf);
+                clipZ = (float) (pz - 2.0 * NEAR_W);
+                clipW = (float) pz;
+            }
+
+            boolean behind = clipW < NEAR_W || (clipZ + clipW) < 0f;
+            scrBehind[i] = behind;
+
+            if (behind) {
                 scrVis[i] = false;
-                double len = Math.hypot(px, py);
+                double len = Math.hypot(clipX, clipY);
                 if (len < 1e-4) {
                     scrX[i] = (int) halfW;
                     scrY[i] = h + 100;
                 } else {
-                    scrX[i] = (int) Math.round(halfW + (px / len) * (w + h));
-                    scrY[i] = (int) Math.round(halfH - (py / len) * (w + h));
+                    double span = w + h;
+                    scrX[i] = (int) Math.round(halfW + (clipX / len) * span);
+                    scrY[i] = (int) Math.round(halfH - (clipY / len) * span);
                 }
                 continue;
             }
 
-            double ndcX = (px / pz) * invTanHalfAspect;
-            double ndcY = -(py / pz) * invTanHalf;
+            float invW = 1.0f / clipW;
+            double ndcX = clipX * invW;
+            double ndcY = clipY * invW;
             if (!finite(ndcX) || !finite(ndcY)) {
                 scrVis[i] = false;
                 continue;
             }
 
             int sx = (int) Math.round((ndcX * 0.5 + 0.5) * w);
-            int sy = (int) Math.round((ndcY * 0.5 + 0.5) * h);
+            int sy = (int) Math.round((0.5 - ndcY * 0.5) * h);
             scrX[i] = sx;
             scrY[i] = sy;
 
@@ -604,7 +677,7 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             }
         }
 
-        // Pass 2: tracers behind brackets (onscreen targets take priority over offscreen edges)
+        // Pass 2: tapered tracers (onscreen targets take priority over offscreen edges)
         if (doTracers && tracerCap > 0) {
             int drawn = 0;
             for (int i = 0; i < arr.length && drawn < tracerCap; i++) {
@@ -612,9 +685,10 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
                 CachedSpot cs = arr[i];
                 double odSq = sq(scrX[i] - ox) + sq(scrY[i] - oy);
                 if (odSq < 64.0) continue;
-                float origFade = (float) Math.max(0.20, Math.min(1.0, odSq / 3600.0));
-                float alpha = scrFade[i] * (i == focusedIdx ? 0.65f : 0.40f) * origFade;
-                Gfx.smoothLine(ctx, ox, oy, scrX[i], scrY[i], Theme.alpha(cs.argb, alpha), tWidth);
+                float origFade = (float) Math.max(0.22, Math.min(1.0, odSq / 3600.0));
+                float alpha = scrFade[i] * (i == focusedIdx ? 0.62f : 0.36f) * origFade;
+                drawTaperedTracer(ctx, w, h, ox, oy, scrX[i], scrY[i], cs.argb, alpha,
+                        i == focusedIdx ? Math.max(1.1f, tWidth) : tWidth);
                 drawn++;
             }
 
@@ -629,17 +703,18 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
                 double scaleX = Math.abs(dirX) < 1e-4 ? 1e9 : (halfW - edgePad) / Math.abs(dirX);
                 double scaleY = Math.abs(dirY) < 1e-4 ? 1e9 : (halfH - edgePad) / Math.abs(dirY);
                 double scale = Math.min(scaleX, scaleY);
+                if (scale > 1e8) scale = 0.0;
                 int ex = clamp((int) Math.round(halfW + dirX * scale), edgePad, w - edgePad);
                 int ey = clamp((int) Math.round(halfH + dirY * scale), edgePad, h - edgePad);
 
-                Gfx.smoothLine(ctx, ox, oy, ex, ey, Theme.alpha(cs.argb, scrFade[i] * 0.28f), tWidth);
+                drawTaperedTracer(ctx, w, h, ox, oy, ex, ey, cs.argb, scrFade[i] * 0.28f, tWidth);
                 Gfx.rect(ctx, ex - 2, ey - 2, 4, 4, Theme.alpha(0xFF000000, scrFade[i] * 0.55f));
                 Gfx.rect(ctx, ex - 1, ey - 1, 2, 2, Theme.alpha(cs.argb, scrFade[i] * 0.92f));
                 edgeDrawn++;
             }
         }
 
-        // Pass 3: back-to-front brackets (skip focused target so it draws exactly once on top)
+        // Pass 3: back-to-front brackets (focused target drawn exactly once on top)
         for (int i = arr.length - 1; i >= 0; i--) {
             if (!scrVis[i] || i == focusedIdx) continue;
             drawBracket(ctx, scrX[i], scrY[i], scrR[i], arr[i].argb, scrFade[i], false);
@@ -649,7 +724,7 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
                     arr[focusedIdx].argb, 1.0f, true);
         }
 
-        // Pass 4: de-overlapped pill labels (focused target pinned on top with XYZ readout)
+        // Pass 4: de-overlapped pill labels (focused target pinned on top with XYZ)
         int maxLbl = maxLabels.intValue();
         if (!showLabels.get() || maxLbl <= 0) return;
 
@@ -661,11 +736,11 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             CachedSpot cs = arr[focusedIdx];
             String l1 = cs.displayName + " \u00B7 " + Math.round(scrDist[focusedIdx]) + "m";
             String l2 = "XYZ " + cs.coords;
-            int pw = Math.max(Gfx.width(l1), Gfx.width(l2)) + 8;
-            int ph = 21;
+            int pw = Math.max(Gfx.width(l1), Gfx.width(l2)) + 15;
+            int ph = 24;
             lblIdx[lblCount] = focusedIdx;
             lblX[lblCount] = clamp(scrX[focusedIdx] - pw / 2, 4, Math.max(4, w - pw - 4));
-            lblY[lblCount] = clamp(scrY[focusedIdx] - (scrR[focusedIdx] + 1) - ph - 4, 4, Math.max(4, h - ph - 4));
+            lblY[lblCount] = clamp(scrY[focusedIdx] - (scrR[focusedIdx] + 1) - ph - 6, 4, Math.max(4, h - ph - 4));
             lblW[lblCount] = pw;
             lblH[lblCount] = ph;
             lblPinned[lblCount] = true;
@@ -677,12 +752,12 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         for (int i = 0; i < arr.length && lblCount < maxLbl; i++) {
             if (!scrVis[i] || i == focusedIdx || scrDist[i] > maxLblD) continue;
             CachedSpot cs = arr[i];
-            String l1 = cs.displayName + " " + Math.round(scrDist[i]) + "m";
-            int pw = Gfx.width(l1) + 8;
-            int ph = 11;
+            String l1 = cs.displayName + " \u00B7 " + Math.round(scrDist[i]) + "m";
+            int pw = Gfx.width(l1) + 18;
+            int ph = 13;
             lblIdx[lblCount] = i;
             lblX[lblCount] = clamp(scrX[i] - pw / 2, 4, Math.max(4, w - pw - 4));
-            lblY[lblCount] = clamp(scrY[i] - scrR[i] - ph - 3, 4, Math.max(4, h - ph - 4));
+            lblY[lblCount] = clamp(scrY[i] - scrR[i] - ph - 4, 4, Math.max(4, h - ph - 4));
             lblW[lblCount] = pw;
             lblH[lblCount] = ph;
             lblPinned[lblCount] = false;
@@ -725,8 +800,8 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
             float alpha = pin ? 1.0f : scrFade[idx];
             double pcx = lblX[k] + lblW[k] * 0.5;
             double pcy = lblY[k] + lblH[k] * 0.5;
-            if (!pin && Math.hypot(pcx - scrX[idx], pcy - scrY[idx]) > 14.0) {
-                Gfx.smoothLine(ctx, scrX[idx], scrY[idx], pcx, pcy, Theme.alpha(cs.argb, 0.28f * alpha), 0.85f);
+            if (!pin && Math.hypot(pcx - scrX[idx], pcy - scrY[idx]) > 16.0) {
+                drawClipped2D(ctx, w, h, scrX[idx], scrY[idx], pcx, pcy, Theme.alpha(cs.argb, 0.28f * alpha), 0.85f);
             }
             drawPill(ctx, lblX[k], lblY[k], lblW[k], lblH[k], lblLine1[k], lblLine2[k], cs.argb, alpha, pin);
         }
@@ -734,7 +809,12 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
 
     @Override protected int hudWidth(MinecraftClient mc) {
         if (!showHud.get()) return 0;
-        return !gateOk ? Gfx.width(Gate.MESSAGE) + 20 : cachedHudW;
+        if (!gateOk) return Gfx.width(Gate.MESSAGE) + 20;
+        int w = cachedHudW;
+        if (!WorldProjection.isValid()) {
+            w = Math.max(w, Gfx.width("STORAGE ESP") + Gfx.width("~FOV") + 28);
+        }
+        return w;
     }
 
     @Override protected int hudHeight(MinecraftClient mc) {
@@ -751,13 +831,17 @@ public final class StorageFinderModule extends HudModule implements HudOverlay {
         Gfx.text(ctx, "STORAGE ESP", x + 10, y + 7, Theme.ELECTRIC);
 
         List<HudCount> counts = countCache;
-        int total = 0;
-        for (HudCount hc : counts) total += hc.count;
-        if (gateOk && total > 0) {
-            String totalTxt = String.valueOf(total);
-            int tw = Gfx.width(totalTxt);
-            Gfx.roundRect(ctx, x + w - tw - 16, y + 6, tw + 8, 9, 4, Theme.alpha(Theme.ELECTRIC, 0.18f));
-            Gfx.text(ctx, totalTxt, x + w - tw - 12, y + 7, Theme.WHITE);
+        if (gateOk && !WorldProjection.isValid()) {
+            Gfx.textRight(ctx, "~FOV", x + w - 10, y + 7, 0xFFFFB454);
+        } else {
+            int total = 0;
+            for (HudCount hc : counts) total += hc.count;
+            if (gateOk && total > 0) {
+                String totalTxt = String.valueOf(total);
+                int tw = Gfx.width(totalTxt);
+                Gfx.roundRect(ctx, x + w - tw - 16, y + 6, tw + 8, 9, 4, Theme.alpha(Theme.ELECTRIC, 0.18f));
+                Gfx.text(ctx, totalTxt, x + w - tw - 12, y + 7, Theme.WHITE);
+            }
         }
 
         Gfx.rect(ctx, x + 10, y + 18, w - 20, 1, Theme.alpha(Theme.BORDER, 0.45f));
