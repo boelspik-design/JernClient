@@ -281,6 +281,10 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         double dist;
         String title = "";
         String breakdown = "";
+
+        Contraption(boolean tableOnly) {
+            this.tableOnly = tableOnly;
+        }
     }
 
     private static final class LabelNode {
