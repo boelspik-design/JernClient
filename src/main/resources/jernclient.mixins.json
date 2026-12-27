@@ -8,7 +8,8 @@
     "HeldItemRendererMixin",
     "PlayerEntityRenderStateMixin",
     "PlayerEntityRendererMixin",
-    "LivingEntityRendererMixin"
+    "LivingEntityRendererMixin",
+    "WorldRendererMatrixMixin"
   ],
   "injectors": {
     "defaultRequire": 1
