@@ -6,6 +6,7 @@ import com.jernclient.gui.Gfx;
 import com.jernclient.gui.Theme;
 import com.jernclient.render.Gate;
 import com.jernclient.render.HudOverlay;
+import com.jernclient.render.WorldProjection;
 import com.jernclient.setting.BoolSetting;
 import com.jernclient.setting.ColorSetting;
 import com.jernclient.setting.ModeSetting;
@@ -20,10 +21,12 @@ import net.minecraft.client.render.Camera;
 import net.minecraft.state.property.Properties;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
+import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
 import net.minecraft.world.chunk.ChunkSection;
 import net.minecraft.world.chunk.WorldChunk;
+import org.joml.Vector4f;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -36,14 +39,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
- * Clean, high-precision Redstone Tracker locked directly to Minecraft's rendered Camera.
- * Features instant 3x3 chunk scanning, per-block crisp depth-cued outlines, inset non-bleeding
- * face fills, optional same-block merging, observer/piston pulse tracking, and Freecam/F5 lock.
+ * High-precision Redstone Tracker locked directly to WorldRenderer's live matrices via WorldProjection.
+ * Features palette-skipped chunk scanning, Smart idle-bracket/active-glow rendering, exact sub-block
+ * bounds, merged same-type cages, tapered tracers, crosshair-safe pills, and hovered rig framing.
  */
 public final class RedstoneTrackerModule extends Module implements HudOverlay {
-    private static final double NEAR = 0.06;
+    private static final float NEAR_W = 0.05f;
+    private static final float CLIP_MARGIN = 1.06f;
     private static final long SCAN_BUDGET_NS = 2_200_000L;
     private static final long FULL_RESCAN_NEAR_MS = 1_200L;
     private static final long FULL_RESCAN_FAR_MS = 4_000L;
@@ -51,8 +56,9 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
     private static final int MAX_FILL_BOXES = 72;
     private static final double MAX_FILL_DIST_SQ = 38.0 * 38.0;
     private static final double PRIORITY_FILL_DIST_SQ = 18.0 * 18.0;
-    private static final double FLAT_DUST_HEIGHT = 0.10;
-    private static final double FLAT_LOGIC_HEIGHT = 0.16;
+    private static final double FLAT_DUST_HEIGHT = 0.08;
+    private static final double FLAT_LOGIC_HEIGHT = 0.14;
+    private static final double DETECTOR_HEIGHT = 0.375;
 
     private static final int[] DX6 = {1, -1, 0, 0, 0, 0};
     private static final int[] DY6 = {0, 0, 1, -1, 0, 0};
@@ -76,7 +82,7 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
             {0, 3, 7, 4}, // -X west
             {1, 2, 6, 5}  // +X east
     };
-    private static final float[] FACE_SHADE = {0.82f, 1.00f, 0.92f, 0.92f, 0.87f, 0.87f};
+    private static final float[] FACE_SHADE = {0.72f, 1.08f, 0.90f, 0.88f, 0.94f, 0.82f};
 
     private enum Cat {
         REDSTONE_BLOCK(0, 6, 0xFFF2F5FA, "Redstone Blk"),
@@ -176,13 +182,13 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
     // Scan & render limits
     private final NumberSetting chunkRange = add(new NumberSetting("Range (chunks)", 6, 2, 12, 1));
     private final NumberSetting maxBoxes = add(new NumberSetting("Max Render Boxes", 220, 20, 400, 20));
-    private final BoolSetting mergeBlocks = add(new BoolSetting("Merge Blocks", false));
-    private final NumberSetting nearFade = add(new NumberSetting("Near Fade (m)", 0.5, 0.0, 3.0, 0.1));
+    private final BoolSetting mergeBlocks = add(new BoolSetting("Merge Blocks", true));
+    private final NumberSetting nearFade = add(new NumberSetting("Near Fade (m)", 2.2, 0.0, 5.0, 0.1));
 
     // Visual styling
-    private final ModeSetting renderStyle = add(new ModeSetting("Style", "Clean Box", "Clean Box", "Glow Box", "Brackets", "Wireframe"));
-    private final ModeSetting fillMode = add(new ModeSetting("Fill Mode", "Subtle", "Subtle", "Active Only", "Off"));
-    private final NumberSetting fillOpacity = add(new NumberSetting("Fill Opacity", 0.13, 0.03, 0.45, 0.01));
+    private final ModeSetting renderStyle = add(new ModeSetting("Style", "Smart", "Smart", "Clean Box", "Glow Box", "Brackets", "Wireframe"));
+    private final ModeSetting fillMode = add(new ModeSetting("Fill Mode", "Active Only", "Active Only", "Subtle", "Off"));
+    private final NumberSetting fillOpacity = add(new NumberSetting("Fill Opacity", 0.15, 0.03, 0.45, 0.01));
     private final NumberSetting lineWidth = add(new NumberSetting("Line Width", 1.2, 0.8, 2.8, 0.1));
     private final BoolSetting dimBackEdges = add(new BoolSetting("Dim Back Edges", true));
     private final ModeSetting colorMode = add(new ModeSetting("Color Mode", "Clean White", "Clean White", "Type Coded"));
@@ -211,7 +217,9 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         final int x, y, z;
         final long key;
         final Cat cat;
-        final double height;
+        double ox0, oy0, oz0, ox1, oy1, oz1;
+        boolean fullFootprint;
+        boolean fullHeight;
         Block block;
         boolean powered;
         boolean liveActive;
@@ -220,15 +228,56 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         int recentFlips;
         int stamp;
 
-        BlockNode(int x, int y, int z, long key, Cat cat, double height, Block block, boolean powered) {
+        BlockNode(int x, int y, int z, long key, Cat cat, Block block, BlockState st, boolean powered) {
             this.x = x;
             this.y = y;
             this.z = z;
             this.key = key;
             this.cat = cat;
-            this.height = height;
             this.block = block;
             this.powered = powered;
+            updateShape(block, st);
+        }
+
+        void updateShape(Block b, BlockState st) {
+            if (b == Blocks.REDSTONE_WIRE || b == Blocks.POWERED_RAIL
+                    || b == Blocks.DETECTOR_RAIL || b == Blocks.ACTIVATOR_RAIL) {
+                ox0 = 0.0; oy0 = 0.0; oz0 = 0.0;
+                ox1 = 1.0; oy1 = FLAT_DUST_HEIGHT; oz1 = 1.0;
+                fullFootprint = true;
+                fullHeight = false;
+            } else if (b == Blocks.REPEATER || b == Blocks.COMPARATOR) {
+                ox0 = 0.0; oy0 = 0.0; oz0 = 0.0;
+                ox1 = 1.0; oy1 = FLAT_LOGIC_HEIGHT; oz1 = 1.0;
+                fullFootprint = true;
+                fullHeight = false;
+            } else if (b == Blocks.DAYLIGHT_DETECTOR) {
+                ox0 = 0.0; oy0 = 0.0; oz0 = 0.0;
+                ox1 = 1.0; oy1 = DETECTOR_HEIGHT; oz1 = 1.0;
+                fullFootprint = true;
+                fullHeight = false;
+            } else if (b == Blocks.REDSTONE_TORCH) {
+                ox0 = 0.36; oy0 = 0.0; oz0 = 0.36;
+                ox1 = 0.64; oy1 = 0.66; oz1 = 0.64;
+                fullFootprint = false;
+                fullHeight = false;
+            } else if (b == Blocks.REDSTONE_WALL_TORCH && st != null && st.contains(Properties.HORIZONTAL_FACING)) {
+                Direction d = st.get(Properties.HORIZONTAL_FACING);
+                switch (d) {
+                    case NORTH -> { ox0 = 0.34; oy0 = 0.19; oz0 = 0.66; ox1 = 0.66; oy1 = 0.81; oz1 = 1.00; }
+                    case SOUTH -> { ox0 = 0.34; oy0 = 0.19; oz0 = 0.00; ox1 = 0.66; oy1 = 0.81; oz1 = 0.34; }
+                    case WEST  -> { ox0 = 0.66; oy0 = 0.19; oz0 = 0.34; ox1 = 1.00; oy1 = 0.81; oz1 = 0.66; }
+                    case EAST  -> { ox0 = 0.00; oy0 = 0.19; oz0 = 0.34; ox1 = 0.34; oy1 = 0.81; oz1 = 0.66; }
+                    default    -> { ox0 = 0.32; oy0 = 0.19; oz0 = 0.32; ox1 = 0.68; oy1 = 0.81; oz1 = 0.68; }
+                }
+                fullFootprint = false;
+                fullHeight = false;
+            } else {
+                ox0 = 0.0; oy0 = 0.0; oz0 = 0.0;
+                ox1 = 1.0; oy1 = 1.0; oz1 = 1.0;
+                fullFootprint = true;
+                fullHeight = true;
+            }
         }
     }
 
@@ -253,19 +302,18 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         final double x0, y0, z0, x1, y1, z1;
         final Cat cat;
         final boolean flat;
+        final boolean narrow;
         final boolean active;
         double distSq;
         boolean allowFill;
 
-        RenderBox(int bx0, int by0, int bz0, int bx1, int by1, int bz1, Cat cat, double height, boolean active) {
-            this.x0 = bx0;
-            this.y0 = by0;
-            this.z0 = bz0;
-            this.x1 = bx1;
-            this.y1 = height < 1.0 ? (by0 + height) : by1;
-            this.z1 = bz1;
+        RenderBox(double x0, double y0, double z0, double x1, double y1, double z1,
+                  Cat cat, boolean flat, boolean narrow, boolean active) {
+            this.x0 = x0; this.y0 = y0; this.z0 = z0;
+            this.x1 = x1; this.y1 = y1; this.z1 = z1;
             this.cat = cat;
-            this.flat = height < 1.0;
+            this.flat = flat;
+            this.narrow = narrow;
             this.active = active;
         }
     }
@@ -279,8 +327,8 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         boolean clock;
         long lastFlipMs;
         double cx, cy, cz;
-        int minY = Integer.MAX_VALUE;
-        int maxY = Integer.MIN_VALUE;
+        int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
         int anchorX, anchorY, anchorZ;
         Cat leadCat = Cat.CRAFTING_TABLES;
         double dist;
@@ -317,34 +365,62 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         }
     }
 
-    /** Exact projection camera synced directly to Minecraft's rendered Camera (F5 + Freecam safe). */
+    /**
+     * Exact homogeneous clip-space projector backed by WorldProjection (live WorldRenderer matrices).
+     * Automatically falls back to Camera yaw/pitch + options.getFov() only if the mixin is absent.
+     */
     private static final class Cam {
+        boolean usingMatrix;
         double cx, cy, cz;
+        // Fallback basis (used solely when !WorldProjection.isValid())
         double fx, fy, fz, rx, rz, ux, uy, uz;
         double invTanHalf, invTanHalfAspect;
+
         int w, h;
         double halfW, halfH;
         int fillRectBudget;
 
-        final double[] px8 = new double[8];
-        final double[] py8 = new double[8];
-        final double[] pz8 = new double[8];
+        final Vector4f[] clip8 = new Vector4f[8];
+        final Vector4f[] clipA = new Vector4f[8];
+        final Vector4f[] clipB = new Vector4f[8];
+        final Vector4f tmpV0 = new Vector4f();
         final double[] sx8 = new double[8];
         final double[] sy8 = new double[8];
-        final double[] clipX = new double[8];
-        final double[] clipY = new double[8];
-        final double[] clipZ = new double[8];
         final double[] polyX = new double[8];
         final double[] polyY = new double[8];
         final boolean[] front = new boolean[6];
 
+        Cam() {
+            for (int i = 0; i < 8; i++) {
+                clip8[i] = new Vector4f();
+                clipA[i] = new Vector4f();
+                clipB[i] = new Vector4f();
+            }
+        }
+
         boolean init(MinecraftClient mc) {
+            this.w = mc.getWindow().getScaledWidth();
+            this.h = mc.getWindow().getScaledHeight();
+            if (w <= 0 || h <= 0) return false;
+            this.halfW = w * 0.5;
+            this.halfH = h * 0.5;
+            this.fillRectBudget = MAX_FILL_RECTS;
+
+            if (WorldProjection.isValid()) {
+                this.usingMatrix = true;
+                this.cx = WorldProjection.camX();
+                this.cy = WorldProjection.camY();
+                this.cz = WorldProjection.camZ();
+                return finite(cx) && finite(cy) && finite(cz);
+            }
+
+            // Fallback when WorldRendererMatrixMixin isn't registered yet
             Camera camera = mc.gameRenderer.getCamera();
             if (camera == null || !camera.isReady()) return false;
-
             Vec3d pos = camera.getCameraPos();
             if (!finite(pos.x) || !finite(pos.y) || !finite(pos.z)) return false;
 
+            this.usingMatrix = false;
             this.cx = pos.x;
             this.cy = pos.y;
             this.cz = pos.z;
@@ -360,36 +436,45 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
             this.uy = rz * fx - rx * fz;
             this.uz = rx * fy;
 
-            this.w = mc.getWindow().getScaledWidth();
-            this.h = mc.getWindow().getScaledHeight();
-            this.halfW = w * 0.5;
-            this.halfH = h * 0.5;
-
             double fovDeg = Math.max(30.0, Math.min(130.0, mc.options.getFov().getValue()));
             double tanHalf = Math.tan(Math.toRadians(fovDeg) * 0.5);
             double aspect = w / (double) Math.max(1, h);
             this.invTanHalf = 1.0 / tanHalf;
             this.invTanHalfAspect = 1.0 / (tanHalf * aspect);
-            this.fillRectBudget = MAX_FILL_RECTS;
             return true;
         }
 
-        boolean projectTo(double x, double y, double z, double[] out) {
-            double dx = x - cx, dy = y - cy, dz = z - cz;
+        void toClip(double wx, double wy, double wz, Vector4f out) {
+            if (usingMatrix) {
+                WorldProjection.toClip(wx, wy, wz, out);
+                return;
+            }
+            double dx = wx - cx, dy = wy - cy, dz = wz - cz;
             double pz = dx * fx + dy * fy + dz * fz;
-            if (pz <= NEAR) return false;
             double px = dx * rx + dz * rz;
             double py = dx * ux + dy * uy + dz * uz;
-            double sx = (px / pz * invTanHalfAspect * 0.5 + 0.5) * w;
-            double sy = (0.5 - py / pz * invTanHalf * 0.5) * h;
+            out.set(
+                    (float) (px * invTanHalfAspect),
+                    (float) (py * invTanHalf),
+                    (float) (pz - 2.0 * NEAR_W),
+                    (float) pz
+            );
+        }
+
+        boolean projectTo(double wx, double wy, double wz, double[] out) {
+            toClip(wx, wy, wz, tmpV0);
+            if (tmpV0.w < NEAR_W || (tmpV0.z + tmpV0.w) < 0f) return false;
+            float invW = 1.0f / tmpV0.w;
+            double sx = (tmpV0.x * invW * 0.5 + 0.5) * w;
+            double sy = (0.5 - tmpV0.y * invW * 0.5) * h;
             if (!finite(sx) || !finite(sy)) return false;
             out[0] = sx;
             out[1] = sy;
-            out[2] = pz;
+            out[2] = tmpV0.w;
             return true;
         }
 
-        void drawClipped2D(DrawContext ctx, double sx0, double sy0, double sx1, double sy1, int col, float thick) {
+        private void drawClipped2D(DrawContext ctx, double sx0, double sy0, double sx1, double sy1, int col, float thick) {
             if (((col >>> 24) & 0xFF) < 3) return;
             if (!finite(sx0) || !finite(sy0) || !finite(sx1) || !finite(sy1)) return;
             double pad = Math.max(2.0, thick + 1.0);
@@ -415,84 +500,136 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
             }
             double cx0 = sx0 + dx * t0, cy0 = sy0 + dy * t0;
             double cx1 = sx0 + dx * t1, cy1 = sy0 + dy * t1;
-            if (Math.hypot(cx1 - cx0, cy1 - cy0) < 0.65) return;
+            if (Math.hypot(cx1 - cx0, cy1 - cy0) < 0.6) return;
             Gfx.smoothLine(ctx, cx0, cy0, cx1, cy1, col, thick);
         }
 
-        void drawEdgeCam(DrawContext ctx, double ax, double ay, double az, double bx, double by, double bz, int col, float thick) {
-            boolean aIn = az > NEAR, bIn = bz > NEAR;
-            if (!aIn && !bIn) return;
-            if (!aIn) {
-                double t = (NEAR - az) / (bz - az);
-                ax += (bx - ax) * t; ay += (by - ay) * t; az = NEAR;
-            } else if (!bIn) {
-                double t = (NEAR - bz) / (az - bz);
-                bx += (ax - bx) * t; by += (ay - by) * t; bz = NEAR;
+        private static boolean clipPlane(float d0, float d1, float[] range) {
+            if (d0 < 0f && d1 < 0f) return false;
+            if (d0 < 0f) {
+                float t = d0 / (d0 - d1);
+                if (t > range[0]) range[0] = t;
+            } else if (d1 < 0f) {
+                float t = d0 / (d0 - d1);
+                if (t < range[1]) range[1] = t;
             }
-            double sx0 = (ax / az * invTanHalfAspect * 0.5 + 0.5) * w;
-            double sy0 = (0.5 - ay / az * invTanHalf * 0.5) * h;
-            double sx1 = (bx / bz * invTanHalfAspect * 0.5 + 0.5) * w;
-            double sy1 = (0.5 - by / bz * invTanHalf * 0.5) * h;
-            drawClipped2D(ctx, sx0, sy0, sx1, sy1, col, thick);
+            return range[0] <= range[1];
         }
 
-        void drawLineWorld(DrawContext ctx, double x0, double y0, double z0, double x1, double y1, double z1, int col, float thick) {
-            double dx0 = x0 - cx, dy0 = y0 - cy, dz0 = z0 - cz;
-            double dx1 = x1 - cx, dy1 = y1 - cy, dz1 = z1 - cz;
-            drawEdgeCam(ctx,
-                    dx0 * rx + dz0 * rz, dx0 * ux + dy0 * uy + dz0 * uz, dx0 * fx + dy0 * fy + dz0 * fz,
-                    dx1 * rx + dz1 * rz, dx1 * ux + dy1 * uy + dz1 * uz, dx1 * fx + dy1 * fy + dz1 * fz,
-                    col, thick);
-        }
-
-        void drawTracer(DrawContext ctx, String origin, double x, double y, double z,
-                        int col, float thick, boolean hideBehind) {
+        private void drawClippedSegment(DrawContext ctx, Vector4f a, Vector4f b, int col, float thick) {
             if (((col >>> 24) & 0xFF) < 3) return;
-            double dx = x - cx, dy = y - cy, dz = z - cz;
-            double pz = dx * fx + dy * fy + dz * fz;
-            if (pz <= NEAR && hideBehind) return;
+            float[] range = {0f, 1f};
+            if (!clipPlane(a.w - NEAR_W, b.w - NEAR_W, range)) return;
+            if (!clipPlane(a.z + a.w, b.z + b.w, range)) return;
+            if (!clipPlane(a.x + CLIP_MARGIN * a.w, b.x + CLIP_MARGIN * b.w, range)) return;
+            if (!clipPlane(CLIP_MARGIN * a.w - a.x, CLIP_MARGIN * b.w - b.x, range)) return;
+            if (!clipPlane(a.y + CLIP_MARGIN * a.w, b.y + CLIP_MARGIN * b.w, range)) return;
+            if (!clipPlane(CLIP_MARGIN * a.w - a.y, CLIP_MARGIN * b.w - b.y, range)) return;
 
-            double px = dx * rx + dz * rz;
-            double py = dx * ux + dy * uy + dz * uz;
+            float t0 = range[0], t1 = range[1];
+            float aw = a.w + (b.w - a.w) * t0;
+            float bw = a.w + (b.w - a.w) * t1;
+            if (aw < NEAR_W || bw < NEAR_W) return;
+
+            float ax = a.x + (b.x - a.x) * t0;
+            float ay = a.y + (b.y - a.y) * t0;
+            float bx = a.x + (b.x - a.x) * t1;
+            float by = a.y + (b.y - a.y) * t1;
+
+            double sx0 = (ax / aw * 0.5 + 0.5) * w;
+            double sy0 = (0.5 - ay / aw * 0.5) * h;
+            double sx1 = (bx / bw * 0.5 + 0.5) * w;
+            double sy1 = (0.5 - by / bw * 0.5) * h;
+            if (!finite(sx0) || !finite(sy0) || !finite(sx1) || !finite(sy1)) return;
+            if (Math.hypot(sx1 - sx0, sy1 - sy0) < 0.6) return;
+            Gfx.smoothLine(ctx, sx0, sy0, sx1, sy1, col, thick);
+        }
+
+        private void drawLineWorld(DrawContext ctx, double x0, double y0, double z0,
+                                   double x1, double y1, double z1, int col, float thick) {
+            toClip(x0, y0, z0, clipA[0]);
+            toClip(x1, y1, z1, clipA[1]);
+            drawClippedSegment(ctx, clipA[0], clipA[1], col, thick);
+        }
+
+        void drawTracer(DrawContext ctx, String origin, double wx, double wy, double wz,
+                        int col, float alphaBase, float thick, boolean hideBehind, boolean showDot) {
+            if (alphaBase < 0.02f) return;
+            toClip(wx, wy, wz, tmpV0);
+            boolean behind = tmpV0.w < NEAR_W || (tmpV0.z + tmpV0.w) < 0f;
+            if (behind && hideBehind) return;
+
             double ox = halfW;
-            double oy = "Bottom".equals(origin) ? (h - 2) : ("Top".equals(origin) ? 2 : halfH);
+            double oy = "Bottom".equals(origin) ? (h - 2.0) : ("Top".equals(origin) ? 2.0 : halfH);
             double tx, ty;
-            if (pz > NEAR) {
-                tx = (px / pz * invTanHalfAspect * 0.5 + 0.5) * w;
-                ty = (0.5 - py / pz * invTanHalf * 0.5) * h;
+            boolean onScreen = false;
+            if (!behind) {
+                float invW = 1.0f / tmpV0.w;
+                tx = (tmpV0.x * invW * 0.5 + 0.5) * w;
+                ty = (0.5 - tmpV0.y * invW * 0.5) * h;
+                onScreen = tx >= 6 && tx <= w - 6 && ty >= 6 && ty <= h - 6;
             } else {
-                double len = Math.hypot(px, py);
-                if (len < 1e-6) { tx = halfW; ty = h; }
+                double len = Math.hypot(tmpV0.x, tmpV0.y);
+                if (len < 1e-4) { tx = halfW; ty = h + 64.0; }
                 else {
                     double span = w + h;
-                    tx = halfW + (px / len) * span;
-                    ty = halfH - (py / len) * span;
+                    tx = halfW + (tmpV0.x / len) * span;
+                    ty = halfH + (tmpV0.y / len) * span;
                 }
             }
-            drawClipped2D(ctx, ox, oy, tx, ty, col, thick);
+            if (!finite(tx) || !finite(ty)) return;
+
+            // Tapered 6-segment ramp fades softly out of the origin edge instead of stabbing the HUD
+            final int steps = 6;
+            double dx = tx - ox, dy = ty - oy;
+            for (int i = 0; i < steps; i++) {
+                float t0 = i / (float) steps;
+                float t1 = (i + 1) / (float) steps;
+                float segA = alphaBase * (0.08f + 0.92f * (t1 * t1));
+                int sc = Theme.alpha(col, segA);
+                float st = thick * (0.65f + 0.35f * t1);
+                drawClipped2D(ctx, ox + dx * t0, oy + dy * t0, ox + dx * t1, oy + dy * t1, sc, st);
+            }
+            if (showDot && onScreen) {
+                int ix = (int) Math.round(tx);
+                int iy = (int) Math.round(ty);
+                Gfx.rect(ctx, ix - 2, iy - 2, 4, 4, Theme.alpha(0xFF000000, alphaBase * 0.55f));
+                Gfx.rect(ctx, ix - 1, iy - 1, 2, 2, Theme.alpha(col, Math.min(1.0f, alphaBase * 1.4f)));
+            }
         }
 
         void drawBox(DrawContext ctx, RenderBox b, boolean doFill, boolean bracketsOnly, boolean glow,
                      boolean depthCue, int fillCol, int outCol, float thick) {
-            double dx0 = b.x0 - cx, dy0 = b.y0 - cy, dz0 = b.z0 - cz;
-            double dx1 = b.x1 - cx, dy1 = b.y1 - cy, dz1 = b.z1 - cz;
+            double pad = b.narrow ? 0.0 : 0.003;
+            double x0 = b.x0 - pad, y0 = b.y0 - pad, z0 = b.z0 - pad;
+            double x1 = b.x1 + pad, y1 = b.y1 + pad, z1 = b.z1 + pad;
 
+            int allOut = 0x3F;
             boolean anyIn = false, allIn = true;
             double minX = Double.POSITIVE_INFINITY, maxX = Double.NEGATIVE_INFINITY;
             double minY = Double.POSITIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY;
 
             for (int i = 0; i < 8; i++) {
-                double dx = (i == 1 || i == 2 || i == 5 || i == 6) ? dx1 : dx0;
-                double dy = (i >= 4) ? dy1 : dy0;
-                double dz = (i == 2 || i == 3 || i == 6 || i == 7) ? dz1 : dz0;
-                double px = dx * rx + dz * rz;
-                double py = dx * ux + dy * uy + dz * uz;
-                double pz = dx * fx + dy * fy + dz * fz;
-                px8[i] = px; py8[i] = py; pz8[i] = pz;
-                if (pz > NEAR) {
+                double bx = (i == 1 || i == 2 || i == 5 || i == 6) ? x1 : x0;
+                double by = (i >= 4) ? y1 : y0;
+                double bz = (i == 2 || i == 3 || i == 6 || i == 7) ? z1 : z0;
+                Vector4f v = clip8[i];
+                toClip(bx, by, bz, v);
+
+                int m = 0;
+                if (v.w < NEAR_W) m |= 1;
+                if (v.z + v.w < 0f) m |= 2;
+                if (v.x < -CLIP_MARGIN * v.w) m |= 4;
+                if (v.x > CLIP_MARGIN * v.w) m |= 8;
+                if (v.y < -CLIP_MARGIN * v.w) m |= 16;
+                if (v.y > CLIP_MARGIN * v.w) m |= 32;
+                allOut &= m;
+
+                if (v.w >= NEAR_W && (v.z + v.w) >= 0f) {
                     anyIn = true;
-                    double sx = (px / pz * invTanHalfAspect * 0.5 + 0.5) * w;
-                    double sy = (0.5 - py / pz * invTanHalf * 0.5) * h;
+                    float invW = 1.0f / v.w;
+                    double sx = (v.x * invW * 0.5 + 0.5) * w;
+                    double sy = (0.5 - v.y * invW * 0.5) * h;
                     sx8[i] = sx; sy8[i] = sy;
                     if (sx < minX) minX = sx;
                     if (sx > maxX) maxX = sx;
@@ -503,10 +640,12 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
                 }
             }
 
-            if (!anyIn) return;
+            if (allOut != 0 || !anyIn) return;
             if (allIn && (maxX < -2 || minX > w + 2 || maxY < -2 || minY > h + 2)) return;
 
+            int outA = (outCol >>> 24) & 0xFF;
             if (allIn && (maxX - minX) < 3.0 && (maxY - minY) < 3.0) {
+                if (outA < 3) return;
                 int ix = Math.max(0, (int) Math.floor(minX));
                 int iy = Math.max(0, (int) Math.floor(minY));
                 if (ix < w && iy < h) {
@@ -517,30 +656,33 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
                 return;
             }
 
-            front[0] = dy0 > 0.0;
-            front[1] = dy1 < 0.0;
-            front[2] = dz0 > 0.0;
-            front[3] = dz1 < 0.0;
-            front[4] = dx0 > 0.0;
-            front[5] = dx1 < 0.0;
+            front[0] = (y0 - cy) > 0.0;
+            front[1] = (y1 - cy) < 0.0;
+            front[2] = (z0 - cz) > 0.0;
+            front[3] = (z1 - cz) < 0.0;
+            front[4] = (x0 - cx) > 0.0;
+            front[5] = (x1 - cx) < 0.0;
 
             if (doFill && fillRectBudget > 0 && ((fillCol >>> 24) & 0xFF) >= 3) {
                 for (int f = 0; f < 6; f++) {
+                    if (b.flat && f == 0) continue;
                     if (front[f] && fillRectBudget > 0) {
                         fillClippedFaceInset(ctx, FACES[f], Theme.alpha(fillCol, FACE_SHADE[f]));
                     }
                 }
             }
 
-            if (((outCol >>> 24) & 0xFF) < 3) return;
+            if (outA < 3) return;
+
             if (bracketsOnly) {
-                double lx = Math.min(0.28, (b.x1 - b.x0) * 0.28);
-                double ly = Math.min(0.28, (b.y1 - b.y0) * 0.34);
-                double lz = Math.min(0.28, (b.z1 - b.z0) * 0.28);
+                double spanX = x1 - x0, spanY = y1 - y0, spanZ = z1 - z0;
+                double lx = clampD(spanX * 0.24, b.narrow ? 0.07 : 0.16, Math.min(0.85, spanX * 0.42));
+                double ly = clampD(spanY * 0.28, b.flat ? 0.04 : (b.narrow ? 0.10 : 0.16), Math.min(0.85, spanY * 0.44));
+                double lz = clampD(spanZ * 0.24, b.narrow ? 0.07 : 0.16, Math.min(0.85, spanZ * 0.42));
                 for (int c = 0; c < 8; c++) {
-                    double bx = (c == 1 || c == 2 || c == 5 || c == 6) ? b.x1 : b.x0;
-                    double by = (c >= 4) ? b.y1 : b.y0;
-                    double bz = (c == 2 || c == 3 || c == 6 || c == 7) ? b.z1 : b.z0;
+                    double bx = (c == 1 || c == 2 || c == 5 || c == 6) ? x1 : x0;
+                    double by = (c >= 4) ? y1 : y0;
+                    double bz = (c == 2 || c == 3 || c == 6 || c == 7) ? z1 : z0;
                     double sx = (c == 1 || c == 2 || c == 5 || c == 6) ? -lx : lx;
                     double sy = (c >= 4) ? -ly : ly;
                     double sz = (c == 2 || c == 3 || c == 6 || c == 7) ? -lz : lz;
@@ -551,13 +693,13 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
                 return;
             }
 
-            int backCol = Theme.alpha(outCol, 0.34f);
-            int innerCol = Theme.alpha(outCol, 0.78f);
-            int glowCol = glow ? Theme.alpha(outCol, 0.22f) : 0;
+            int backCol = Theme.alpha(outCol, 0.30f);
+            int innerCol = Theme.alpha(outCol, 0.72f);
+            int glowCol = glow ? Theme.alpha(outCol, 0.19f) : 0;
             float backThick = Math.max(0.7f, thick * 0.78f);
             float innerThick = Math.max(0.8f, thick * 0.90f);
 
-            // Pass 0: back edges, Pass 1: inner front creases, Pass 2: crisp outer silhouette (+ optional glow)
+            // Pass 0: back creases, Pass 1: inner front creases, Pass 2: crisp outer silhouette (+ optional glow)
             for (int pass = 0; pass < 3; pass++) {
                 for (int i = 0; i < 12; i++) {
                     boolean f0 = front[EDGE_FACES[i][0]];
@@ -578,49 +720,68 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         }
 
         private void drawBoxEdge(DrawContext ctx, int a, int k, int col, float thick) {
-            if (pz8[a] > NEAR && pz8[k] > NEAR) {
+            Vector4f va = clip8[a], vk = clip8[k];
+            if (va.w >= NEAR_W && (va.z + va.w) >= 0f && vk.w >= NEAR_W && (vk.z + vk.w) >= 0f) {
                 drawClipped2D(ctx, sx8[a], sy8[a], sx8[k], sy8[k], col, thick);
             } else {
-                drawEdgeCam(ctx, px8[a], py8[a], pz8[a], px8[k], py8[k], pz8[k], col, thick);
+                drawClippedSegment(ctx, va, vk, col, thick);
             }
         }
 
-        /** Near-plane clipped fill strictly inset via ceil/floor so stair-steps never bleed outside crisp edges. */
-        private void fillClippedFaceInset(DrawContext ctx, int[] face, int color) {
-            int n = 0;
-            int prev = face[3];
-            double pxP = px8[prev], pyP = py8[prev], pzP = pz8[prev];
-            boolean prevIn = pzP >= NEAR;
-            for (int i = 0; i < 4; i++) {
-                int cur = face[i];
-                double pxC = px8[cur], pyC = py8[cur], pzC = pz8[cur];
-                boolean curIn = pzC >= NEAR;
+        private static int clipPolyNear(Vector4f[] in, int inCount, Vector4f[] out, boolean checkZPlane) {
+            if (inCount < 3) return 0;
+            int outCount = 0;
+            Vector4f prev = in[inCount - 1];
+            float prevD = checkZPlane ? (prev.z + prev.w) : (prev.w - NEAR_W);
+            boolean prevIn = prevD >= 0f;
+
+            for (int i = 0; i < inCount; i++) {
+                Vector4f cur = in[i];
+                float curD = checkZPlane ? (cur.z + cur.w) : (cur.w - NEAR_W);
+                boolean curIn = curD >= 0f;
+
                 if (curIn) {
                     if (!prevIn) {
-                        double t = (NEAR - pzP) / (pzC - pzP);
-                        clipX[n] = pxP + (pxC - pxP) * t;
-                        clipY[n] = pyP + (pyC - pyP) * t;
-                        clipZ[n] = NEAR;
-                        n++;
+                        float t = prevD / (prevD - curD);
+                        lerpVec(prev, cur, t, out[outCount++]);
                     }
-                    clipX[n] = pxC; clipY[n] = pyC; clipZ[n] = pzC;
-                    n++;
+                    out[outCount++].set(cur);
                 } else if (prevIn) {
-                    double t = (NEAR - pzP) / (pzC - pzP);
-                    clipX[n] = pxP + (pxC - pxP) * t;
-                    clipY[n] = pyP + (pyC - pyP) * t;
-                    clipZ[n] = NEAR;
-                    n++;
+                    float t = prevD / (prevD - curD);
+                    lerpVec(prev, cur, t, out[outCount++]);
                 }
-                prev = cur; pxP = pxC; pyP = pyC; pzP = pzC; prevIn = curIn;
+                prev = cur;
+                prevD = curD;
+                prevIn = curIn;
             }
+            return outCount;
+        }
+
+        private static void lerpVec(Vector4f a, Vector4f b, float t, Vector4f out) {
+            out.set(
+                    a.x + (b.x - a.x) * t,
+                    a.y + (b.y - a.y) * t,
+                    a.z + (b.z - a.z) * t,
+                    a.w + (b.w - a.w) * t
+            );
+        }
+
+        /** Near-plane clipped scanline fill strictly inset via ceil/floor with vertical rectangle run-merging. */
+        private void fillClippedFaceInset(DrawContext ctx, int[] face, int color) {
+            for (int i = 0; i < 4; i++) clipA[i].set(clip8[face[i]]);
+            int n = clipPolyNear(clipA, 4, clipB, false);
+            if (n < 3) return;
+            n = clipPolyNear(clipB, n, clipA, true);
             if (n < 3) return;
 
             double minX = Double.POSITIVE_INFINITY, maxX = Double.NEGATIVE_INFINITY;
             double minY = Double.POSITIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY;
             for (int i = 0; i < n; i++) {
-                double sx = (clipX[i] / clipZ[i] * invTanHalfAspect * 0.5 + 0.5) * w;
-                double sy = (0.5 - clipY[i] / clipZ[i] * invTanHalf * 0.5) * h;
+                Vector4f v = clipA[i];
+                if (v.w < NEAR_W) return;
+                float invW = 1.0f / v.w;
+                double sx = (v.x * invW * 0.5 + 0.5) * w;
+                double sy = (0.5 - v.y * invW * 0.5) * h;
                 if (!finite(sx) || !finite(sy)) return;
                 polyX[i] = sx; polyY[i] = sy;
                 if (sx < minX) minX = sx;
@@ -674,7 +835,8 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
     }
 
     private final Cam cam = new Cam();
-    private final double[] projTmp = new double[3];
+    private final double[] projCenterTmp = new double[3];
+    private final double[] projTopTmp = new double[3];
     private final BlockPos.Mutable posTmp = new BlockPos.Mutable();
     private final BlockPos.Mutable nbTmp = new BlockPos.Mutable();
 
@@ -687,9 +849,10 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
 
     private World lastWorld = null;
     private int lastToggleMask = -1;
+    private Predicate<BlockState> scanPredicate = st -> false;
     private int lastChunkRange = -1;
     private int lastBlinkMode = -1;
-    private boolean lastMergeMode = false;
+    private boolean lastMergeMode = true;
     private int scanCursor = 0;
     private int scanStamp = 0;
     private int tickCounter = 0;
@@ -702,7 +865,7 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
 
     public RedstoneTrackerModule() {
         super("Redstone Tracker",
-                "Multi-chunk redstone scanner with F5/Freecam-locked outlines, instant 3x3 tracking, and crimson pulse alerts.",
+                "Matrix-locked redstone tracker with palette-skipped scanning, Smart idle brackets, active pulse glow, and tapered tracers.",
                 Category.BASE_FINDING, false);
     }
 
@@ -728,6 +891,7 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         clustersDirty = true;
         lastWorld = null;
         lastToggleMask = -1;
+        scanPredicate = st -> false;
         lastBlinkMode = -1;
         lastMergeMode = mergeBlocks.get();
         lastCamValid = false;
@@ -777,6 +941,12 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
 
         if (mask != lastToggleMask) {
             lastToggleMask = mask;
+            final int fm = mask;
+            scanPredicate = st -> {
+                if (st.isAir()) return false;
+                Cat c = REGISTRY.get(st.getBlock());
+                return c != null && (fm & c.bit) != 0;
+            };
             chunks.clear();
             renderBoxes.clear();
             contraptions.clear();
@@ -811,7 +981,7 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
                     || !mc.world.isChunkLoaded(r.cx, r.cz);
         });
 
-        // Always warm up the player's immediate 3x3 chunks immediately on toggle/enable
+        // Warm up immediate 3x3 chunks immediately on toggle/enable
         if (immediateWarmup) {
             for (int dx = -1; dx <= 1; dx++) {
                 for (int dz = -1; dz <= 1; dz++) {
@@ -842,7 +1012,7 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
             if (rec == null) {
                 rec = new ChunkRecord(ck, cx, cz);
                 chunks.put(ck, rec);
-                if (discoverBlockEntities(mc.world.getChunk(cx, cz), rec, mask, bMode, holdMs, now)) {
+                if (discoverBlockEntities(mc.world.getChunk(cx, cz), rec, mask, bMode, now)) {
                     rec.dirtyMesh = true;
                     changed = true;
                 }
@@ -909,12 +1079,12 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
             double rx = lastCamValid ? lastCamX : mc.player.getX();
             double ry = lastCamValid ? lastCamY : mc.player.getY();
             double rz = lastCamValid ? lastCamZ : mc.player.getZ();
-            rebuildRenderLists(rx, ry, rz, mc.player.getX(), mc.player.getY(), mc.player.getZ(), now);
+            rebuildRenderLists(rx, ry, rz, now);
             clustersDirty = false;
         }
     }
 
-    private boolean discoverBlockEntities(WorldChunk chunk, ChunkRecord rec, int mask, int bMode, long holdMs, long now) {
+    private boolean discoverBlockEntities(WorldChunk chunk, ChunkRecord rec, int mask, int bMode, long now) {
         boolean changed = false;
         for (Map.Entry<BlockPos, BlockEntity> e : chunk.getBlockEntities().entrySet()) {
             BlockPos bp = e.getKey();
@@ -926,7 +1096,7 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
             long key = BlockPos.asLong(bp.getX(), bp.getY(), bp.getZ());
             if (!rec.nodeMap.containsKey(key)) {
                 boolean pwr = isBlockPowered(b, st);
-                BlockNode n = new BlockNode(bp.getX(), bp.getY(), bp.getZ(), key, cat, boxHeight(b), b, pwr);
+                BlockNode n = new BlockNode(bp.getX(), bp.getY(), bp.getZ(), key, cat, b, st, pwr);
                 n.liveActive = computeLiveActive(n, bMode, now);
                 rec.nodeMap.put(key, n);
                 rec.nodes.add(n);
@@ -945,10 +1115,12 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         int startX = chunk.getPos().getStartX();
         int startZ = chunk.getPos().getStartZ();
         ChunkSection[] sections = chunk.getSectionArray();
+        Predicate<BlockState> pred = scanPredicate;
 
         for (int si = 0; si < sections.length; si++) {
             ChunkSection sec = sections[si];
-            if (sec == null || sec.isEmpty()) continue;
+            // Palette-level fast skip: avoids 4,096 lookups per empty/stone/sky section
+            if (sec == null || sec.isEmpty() || !sec.hasAny(pred)) continue;
             int baseY = bottomY + (si << 4);
             if (baseY > topY) break;
 
@@ -970,7 +1142,7 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
                         boolean pwr = isBlockPowered(b, st);
 
                         if (existing == null) {
-                            BlockNode n = new BlockNode(wx, y, wz, key, cat, boxHeight(b), b, pwr);
+                            BlockNode n = new BlockNode(wx, y, wz, key, cat, b, st, pwr);
                             if (wasScanned && (cat == Cat.REDSTONE_BLOCK || b == Blocks.MOVING_PISTON)) {
                                 triggerPulse(n, holdMs, now);
                             }
@@ -984,6 +1156,7 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
                             if (existing.block != b || existing.powered != pwr) {
                                 existing.block = b;
                                 existing.powered = pwr;
+                                existing.updateShape(b, st);
                                 triggerPulse(existing, holdMs, now);
                                 changed = true;
                             }
@@ -1035,7 +1208,7 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
                                 triggerPulse(dest, holdMs, now);
                             } else {
                                 BlockNode nn = new BlockNode(nx, ny, nz, nk,
-                                        nb == Blocks.REDSTONE_BLOCK ? Cat.REDSTONE_BLOCK : Cat.PISTONS, 1.0, nb, true);
+                                        nb == Blocks.REDSTONE_BLOCK ? Cat.REDSTONE_BLOCK : Cat.PISTONS, nb, ns, true);
                                 triggerPulse(nn, holdMs, now);
                                 nn.liveActive = true;
                                 newPushedTmp.add(nn);
@@ -1053,6 +1226,7 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
             if (b != n.block || pwr != n.powered) {
                 n.block = b;
                 n.powered = pwr;
+                n.updateShape(b, st);
                 triggerPulse(n, holdMs, now);
                 changed = true;
             } else if (b == Blocks.MOVING_PISTON) {
@@ -1127,32 +1301,25 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         return false;
     }
 
-    private static double boxHeight(Block b) {
-        if (b == Blocks.REDSTONE_WIRE || b == Blocks.POWERED_RAIL
-                || b == Blocks.DETECTOR_RAIL || b == Blocks.ACTIVATOR_RAIL) {
-            return FLAT_DUST_HEIGHT;
-        }
-        if (b == Blocks.REPEATER || b == Blocks.COMPARATOR) {
-            return FLAT_LOGIC_HEIGHT;
-        }
-        return 1.0;
-    }
-
-    /** Per-block exact outlines by default; optional merging strictly groups identical Block types only. */
+    /** Exact sub-block outlines; merges contiguous identical full-footprint blocks to kill cage clutter. */
     private static void rebuildChunkMesh(ChunkRecord rec, boolean doMerge) {
         rec.boxes.clear();
         if (rec.nodes.isEmpty()) return;
 
         if (!doMerge) {
             for (BlockNode n : rec.nodes) {
-                rec.boxes.add(new RenderBox(n.x, n.y, n.z, n.x + 1, n.y + 1, n.z + 1, n.cat, n.height, n.liveActive));
+                rec.boxes.add(boxFromNode(n));
             }
             return;
         }
 
         Map<Block, List<BlockNode>> byBlock = new IdentityHashMap<>();
         for (BlockNode n : rec.nodes) {
-            byBlock.computeIfAbsent(n.block, k -> new ArrayList<>()).add(n);
+            if (!n.fullFootprint) {
+                rec.boxes.add(boxFromNode(n));
+            } else {
+                byBlock.computeIfAbsent(n.block, k -> new ArrayList<>()).add(n);
+            }
         }
 
         for (List<BlockNode> sameType : byBlock.values()) {
@@ -1167,11 +1334,18 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         }
     }
 
+    private static RenderBox boxFromNode(BlockNode n) {
+        return new RenderBox(
+                n.x + n.ox0, n.y + n.oy0, n.z + n.oz0,
+                n.x + n.ox1, n.y + n.oy1, n.z + n.oz1,
+                n.cat, !n.fullHeight && n.fullFootprint, !n.fullFootprint, n.liveActive
+        );
+    }
+
     private static void mergeGroup(List<BlockNode> bucket, List<RenderBox> out) {
         if (bucket.isEmpty()) return;
         if (bucket.size() == 1) {
-            BlockNode n = bucket.get(0);
-            out.add(new RenderBox(n.x, n.y, n.z, n.x + 1, n.y + 1, n.z + 1, n.cat, n.height, n.liveActive));
+            out.add(boxFromNode(bucket.get(0)));
             return;
         }
 
@@ -1197,7 +1371,7 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
                 z1++;
             }
 
-            if (seed.height >= 1.0) {
+            if (seed.fullHeight) {
                 expandY:
                 while (true) {
                     for (int z = z0; z < z1; z++) {
@@ -1216,7 +1390,8 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
                     }
                 }
             }
-            out.add(new RenderBox(x0, y0, z0, x1, y1, z1, seed.cat, seed.height, seed.liveActive));
+            double topY = seed.fullHeight ? y1 : (y0 + seed.oy1);
+            out.add(new RenderBox(x0, y0, z0, x1, topY, z1, seed.cat, !seed.fullHeight, false, seed.liveActive));
         }
     }
 
@@ -1230,18 +1405,17 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         spiralOffsets.sort(Comparator.comparingInt(a -> a[0] * a[0] + a[1] * a[1]));
     }
 
-    private void rebuildRenderLists(double camX, double camY, double camZ,
-                                    double playerX, double playerY, double playerZ, long now) {
+    private void rebuildRenderLists(double refX, double refY, double refZ, long now) {
         List<RenderBox> allBoxes = new ArrayList<>();
         for (ChunkRecord rec : chunks.values()) {
             for (RenderBox b : rec.boxes) {
-                b.distSq = aabbDistSq(camX, camY, camZ, b);
+                b.distSq = aabbDistSq(refX, refY, refZ, b);
                 b.allowFill = false;
                 allBoxes.add(b);
             }
         }
 
-        // Prioritize closest & active blocks first so distant clutter never hides nearby observers
+        // Prioritize closest & active blocks so distant clutter never crowds out nearby rigs
         allBoxes.sort(Comparator
                 .comparing((RenderBox b) -> b.distSq <= PRIORITY_FILL_DIST_SQ).reversed()
                 .thenComparing((RenderBox b) -> b.active).reversed()
@@ -1253,7 +1427,6 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
             allBoxes = new ArrayList<>(allBoxes.subList(0, boxCap));
         }
 
-        // Assign fill slots nearest/active first BEFORE sorting back-to-front for drawing
         int fillSlots = 0;
         for (RenderBox b : allBoxes) {
             if (b.distSq <= MAX_FILL_DIST_SQ && (fillSlots < MAX_FILL_BOXES || b.active)) {
@@ -1277,8 +1450,8 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         }
 
         List<Contraption> built = new ArrayList<>();
-        clusterBucket(redstoneNodes, false, 3, playerX, playerY, playerZ, now, built);
-        clusterBucket(tableNodes, true, 2, playerX, playerY, playerZ, now, built);
+        clusterBucket(redstoneNodes, false, 3, refX, refY, refZ, now, built);
+        clusterBucket(tableNodes, true, 2, refX, refY, refZ, now, built);
 
         built.sort(Comparator
                 .comparing((Contraption c) -> !c.tableOnly).reversed()
@@ -1290,7 +1463,7 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
     }
 
     private static void clusterBucket(List<BlockNode> nodes, boolean tableOnly, int reach,
-                                      double px, double py, double pz, long now, List<Contraption> out) {
+                                      double rx, double ry, double rz, long now, List<Contraption> out) {
         if (nodes.isEmpty()) return;
         Map<Long, BlockNode> map = new HashMap<>(nodes.size() * 2);
         for (BlockNode n : nodes) map.put(n.key, n);
@@ -1313,8 +1486,12 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
                 sx += cur.x + 0.5;
                 sy += cur.y + 0.5;
                 sz += cur.z + 0.5;
+                if (cur.x < c.minX) c.minX = cur.x;
                 if (cur.y < c.minY) c.minY = cur.y;
+                if (cur.z < c.minZ) c.minZ = cur.z;
+                if (cur.x > c.maxX) c.maxX = cur.x;
                 if (cur.y > c.maxY) c.maxY = cur.y;
+                if (cur.z > c.maxZ) c.maxZ = cur.z;
 
                 switch (cur.cat) {
                     case REDSTONE_BLOCK -> c.rbCount++;
@@ -1363,7 +1540,7 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
             c.anchorX = anchor.x;
             c.anchorY = anchor.y;
             c.anchorZ = anchor.z;
-            double dx = c.cx - px, dy = c.cy - py, dz = c.cz - pz;
+            double dx = c.cx - rx, dy = c.cy - ry, dz = c.cz - rz;
             c.dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
             c.title = classifyContraption(c);
             c.breakdown = formatBreakdown(c);
@@ -1421,30 +1598,35 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         int baseActive = 0xFF000000 | (activeColor.rgb() & 0xFFFFFF);
         int pulseCol = Theme.lerp(baseIdle, baseActive, 0.25f + 0.75f * pulse);
 
+        boolean haveCam = !renderBoxes.isEmpty() && cam.init(mc);
+        if (haveCam) {
+            lastCamValid = true;
+            lastCamX = cam.cx;
+            lastCamY = cam.cy;
+            lastCamZ = cam.cz;
+        }
+
         if (showHud.get()) {
             drawHud(ctx, mc, pulseCol, baseIdle);
         }
-        if (renderBoxes.isEmpty() || !cam.init(mc)) return;
+        if (!haveCam) return;
 
-        lastCamValid = true;
-        lastCamX = cam.cx;
-        lastCamY = cam.cy;
-        lastCamZ = cam.cz;
-
-        boolean bracketsOnly = renderStyle.is("Brackets");
-        boolean glow = renderStyle.is("Glow Box");
-        boolean wireOnly = renderStyle.is("Wireframe");
+        String style = renderStyle.get();
+        boolean smartStyle = "Smart".equals(style);
+        boolean bracketsStyle = "Brackets".equals(style);
+        boolean glowStyle = "Glow Box".equals(style);
+        boolean wireOnly = "Wireframe".equals(style);
         boolean depthCue = dimBackEdges.get();
         String fMode = fillMode.get();
-        boolean fillAll = !wireOnly && fMode.equals("Subtle");
-        boolean fillActOnly = !wireOnly && fMode.equals("Active Only");
+        boolean fillAll = !wireOnly && "Subtle".equals(fMode);
+        boolean fillActOnly = !wireOnly && "Active Only".equals(fMode);
         boolean coded = colorMode.is("Type Coded");
         float baseFillA = fillOpacity.get().floatValue();
         float lineW = lineWidth.get().floatValue();
         double maxD = chunkRange.get() * 16.0 + 16.0;
         double fadeEnd = nearFade.get();
 
-        // Tracers behind boxes so diagonal lines stay subtle and never slash through close targets
+        // Tapered tracers behind boxes
         if (showTracers.get() && !contraptions.isEmpty()) {
             String origin = tracerOrigin.get();
             boolean hideBehind = hideBehindTracers.get();
@@ -1461,49 +1643,58 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
                 double ay = c.anchorY + 0.5;
                 double az = c.anchorZ + 0.5;
                 double cd = Math.sqrt(distSq(cam.cx, cam.cy, cam.cz, ax, ay, az));
-                if (cd < 5.0) continue;
+                if (cd < 5.5) continue;
 
-                float tFade = cd < 9.0 ? (float) ((cd - 5.0) / 4.0) : 1.0f;
+                float tFade = cd < 10.5 ? (float) ((cd - 5.5) / 5.0) : 1.0f;
+                tFade = tFade * tFade * (3f - 2f * tFade);
                 int col = c.active ? pulseCol : (coded ? c.leadCat.codedColor : baseIdle);
-                float alpha = (c.active ? (0.38f + 0.25f * pulse) : 0.24f) * tFade;
-                cam.drawTracer(ctx, origin, ax, ay, az, Theme.alpha(col, alpha),
-                        c.active ? 1.25f : 0.85f, hideBehind);
+                float alpha = (c.active ? (0.42f + 0.24f * pulse) : 0.26f) * tFade;
+                cam.drawTracer(ctx, origin, ax, ay, az, col, alpha,
+                        c.active ? 1.25f : 0.90f, hideBehind, c.active || c.leadCat.priority >= 5);
                 drawn++;
             }
         }
 
-        // Crisp 3D boxes: fill fades when camera touches the block; outlines ALWAYS stay readable
+        // World-locked boxes with Smart idle brackets / active glow & smooth proximity fade
         for (RenderBox b : renderBoxes) {
-            double camDistSq = aabbDistSq(cam.cx, cam.cy, cam.cz, b);
-            double camDist = Math.sqrt(camDistSq);
+            double camDist = Math.sqrt(aabbDistSq(cam.cx, cam.cy, cam.cz, b));
 
             float fillProx = 1.0f;
             float outProx = 1.0f;
-            if (fadeEnd > 0.01 && camDist < fadeEnd) {
+            if (fadeEnd > 0.05 && camDist < fadeEnd) {
                 float u = (float) Math.max(0.0, camDist / fadeEnd);
-                fillProx = u * u;
-                outProx = 0.45f + 0.55f * u;
+                float sm = u * u * (3f - 2f * u);
+                fillProx = sm * sm;
+                outProx = 0.24f + 0.76f * sm;
             }
 
-            float distFade = Math.max(0.32f, 1.0f - (float) Math.min(1.0, camDist / maxD) * 0.60f);
+            float distFade = Math.max(0.30f, 1.0f - (float) Math.min(1.0, camDist / maxD) * 0.58f);
             int boxCol = b.active ? pulseCol : (coded ? b.cat.codedColor : baseIdle);
+
+            boolean bracketsOnly = bracketsStyle || (smartStyle && !b.active);
+            boolean glow = glowStyle || (smartStyle && b.active);
             boolean doFill = b.allowFill && (fillAll || (fillActOnly && b.active));
 
-            float kindAlpha = b.cat == Cat.REDSTONE_BLOCK ? 1.0f
-                    : (b.cat == Cat.CRAFTING_TABLES ? 0.52f : (b.flat ? 0.78f : 0.94f));
+            float kindAlpha = b.active ? 1.0f
+                    : (b.cat == Cat.REDSTONE_BLOCK ? 0.95f
+                    : (b.cat == Cat.CRAFTING_TABLES ? 0.48f
+                    : (b.cat == Cat.TORCHES || b.cat == Cat.DUST ? 0.68f : 0.88f)));
+
             float fillA = b.active
-                    ? Math.min(0.34f, (baseFillA + 0.12f * pulse) * distFade * fillProx)
-                    : (baseFillA * distFade * fillProx * kindAlpha);
+                    ? Math.min(0.32f, (baseFillA + 0.11f * pulse) * distFade * fillProx)
+                    : (baseFillA * distFade * fillProx * kindAlpha * 0.80f);
             float outA = b.active
-                    ? Math.min(1.0f, (0.80f + 0.20f * pulse) * Math.max(0.55f, distFade) * outProx)
-                    : Math.min(0.95f, 0.88f * distFade * kindAlpha * outProx);
+                    ? Math.min(1.0f, (0.82f + 0.18f * pulse) * Math.max(0.55f, distFade) * outProx)
+                    : Math.min(0.92f, 0.84f * distFade * kindAlpha * outProx);
 
             if (outA < 0.03f && fillA < 0.02f) continue;
 
-            int fillCol = Theme.alpha(boxCol, fillA);
-            int outCol = Theme.alpha(boxCol, outA);
-            float thick = b.active ? (lineW + 0.30f) : (b.cat == Cat.CRAFTING_TABLES ? Math.max(0.8f, lineW * 0.85f) : lineW);
-            cam.drawBox(ctx, b, doFill, bracketsOnly, glow, depthCue, fillCol, outCol, thick);
+            float thick = b.active ? (lineW + 0.30f)
+                    : ((b.cat == Cat.TORCHES || b.cat == Cat.DUST || b.cat == Cat.CRAFTING_TABLES)
+                        ? Math.max(0.75f, lineW * 0.85f) : lineW);
+
+            cam.drawBox(ctx, b, doFill, bracketsOnly, glow, depthCue,
+                    Theme.alpha(boxCol, fillA), Theme.alpha(boxCol, outA), thick);
         }
 
         if (showLabels.get() && !contraptions.isEmpty()) {
@@ -1514,22 +1705,34 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
     private void drawLabels(DrawContext ctx, MinecraftClient mc, int baseIdle, int pulseCol,
                             boolean coded, float pulse, long now) {
         int cap = maxLabels.intValue();
-        double centerX = cam.w * 0.5;
-        double centerY = cam.h * 0.5;
+        double centerX = cam.halfW;
+        double centerY = cam.halfH;
         double playerY = mc.player.getY();
         List<LabelNode> nodes = new ArrayList<>();
+        Contraption hoveredContraption = null;
+        int hoveredAccent = baseIdle;
 
         for (Contraption c : contraptions) {
             if (nodes.size() >= cap) break;
-            if (!cam.projectTo(c.cx, c.maxY + 1.15, c.cz, projTmp)) continue;
-            if (projTmp[2] < 1.8) continue;
-            if (projTmp[0] < -48 || projTmp[0] > cam.w + 48 || projTmp[1] < -24 || projTmp[1] > cam.h + 24) continue;
+            if (!cam.projectTo(c.cx, c.maxY + 0.65, c.cz, projTopTmp)) continue;
+            double camDist = Math.sqrt(distSq(cam.cx, cam.cy, cam.cz, c.cx, c.cy, c.cz));
 
-            boolean hovered = Math.hypot(projTmp[0] - centerX, projTmp[1] - centerY) <= 34.0;
+            boolean hasCenter = cam.projectTo(c.cx, c.cy, c.cz, projCenterTmp);
+            double dTop = Math.hypot(projTopTmp[0] - centerX, projTopTmp[1] - centerY);
+            double dCenter = hasCenter ? Math.hypot(projCenterTmp[0] - centerX, projCenterTmp[1] - centerY) : 999.0;
+            boolean hovered = camDist <= 64.0 && Math.min(dTop, dCenter) <= 32.0;
+
+            // Suppress floating close-range clutter (e.g. idle lamps at your feet) unless hovered or active
+            if (camDist < 4.5 && !c.active && !hovered) continue;
+            if (c.tableOnly && camDist > 20.0 && !hovered) continue;
+            if (projTopTmp[0] < -48 || projTopTmp[0] > cam.w + 48 || projTopTmp[1] < -24 || projTopTmp[1] > cam.h + 24) continue;
+
             int accent = c.active ? pulseCol : (coded ? c.leadCat.codedColor : baseIdle);
-            String distStr = Math.round(c.dist) + "m";
+            String distStr = Math.round(camDist) + "m";
 
-            if (hovered) {
+            if (hovered && hoveredContraption == null) {
+                hoveredContraption = c;
+                hoveredAccent = accent;
                 String status = c.clock ? "CLOCK" : (c.active ? "ACTIVE (" + c.activeCount + ")" : "IDLE");
                 if (c.lastFlipMs > 0L && !c.active) {
                     status += " · " + formatAge(now - c.lastFlipMs);
@@ -1542,17 +1745,33 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
 
                 int w = Math.max(Gfx.width(l1), Math.max(Gfx.width(l2), Gfx.width(l3))) + 15;
                 int h = 34;
-                int bx = clamp((int) Math.round(projTmp[0] - w * 0.5), 4, Math.max(4, cam.w - w - 4));
-                int by = clamp((int) Math.round(projTmp[1] - h - 4), 4, Math.max(4, cam.h - h - 4));
-                nodes.add(new LabelNode(accent, c.active, projTmp[0], projTmp[1], true, bx, by, w, h, l1, l2, l3));
+                int bx = clamp((int) Math.round(projTopTmp[0] - w * 0.5), 4, Math.max(4, cam.w - w - 4));
+                int by = clamp((int) Math.round(projTopTmp[1] - h - 10), 4, Math.max(4, cam.h - h - 4));
+                if (bx < centerX + 16 && bx + w > centerX - 16 && by < centerY + 12 && by + h > centerY - 12) {
+                    by = clamp((int) Math.round(centerY - 18 - h), 4, Math.max(4, cam.h - h - 4));
+                }
+                nodes.add(new LabelNode(accent, c.active, projTopTmp[0], projTopTmp[1], true, bx, by, w, h, l1, l2, l3));
             } else {
                 String l1 = c.title + (c.totalBlocks > 1 ? " ×" + c.totalBlocks : "") + " · " + distStr;
-                int w = Gfx.width(l1) + 14;
+                int w = Gfx.width(l1) + 18;
                 int h = 13;
-                int bx = clamp((int) Math.round(projTmp[0] - w * 0.5), 4, Math.max(4, cam.w - w - 4));
-                int by = clamp((int) Math.round(projTmp[1] - h * 0.5), 4, Math.max(4, cam.h - h - 4));
-                nodes.add(new LabelNode(accent, c.active, projTmp[0], projTmp[1], false, bx, by, w, h, l1, "", ""));
+                int bx = clamp((int) Math.round(projTopTmp[0] - w * 0.5), 4, Math.max(4, cam.w - w - 4));
+                int by = clamp((int) Math.round(projTopTmp[1] - h - 4), 4, Math.max(4, cam.h - h - 4));
+                if (bx < centerX + 30 && bx + w > centerX - 30 && by < centerY + 14 && by + h > centerY - 14) {
+                    by = clamp((int) Math.round(centerY - 16 - h), 4, Math.max(4, cam.h - h - 4));
+                }
+                nodes.add(new LabelNode(accent, c.active, projTopTmp[0], projTopTmp[1], false, bx, by, w, h, l1, "", ""));
             }
+        }
+
+        // Frame the hovered contraption's full bounds with sleek outer corner brackets
+        if (hoveredContraption != null && hoveredContraption.totalBlocks > 1) {
+            RenderBox frame = new RenderBox(
+                    hoveredContraption.minX - 0.05, hoveredContraption.minY - 0.05, hoveredContraption.minZ - 0.05,
+                    hoveredContraption.maxX + 1.05, hoveredContraption.maxY + 1.05, hoveredContraption.maxZ + 1.05,
+                    hoveredContraption.leadCat, false, false, hoveredContraption.active
+            );
+            cam.drawBox(ctx, frame, false, true, false, false, 0, Theme.alpha(hoveredAccent, 0.72f), 1.35f);
         }
 
         if (nodes.isEmpty()) return;
@@ -1582,23 +1801,24 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
             LabelNode n = nodes.get(i);
             float cx = n.x + n.w * 0.5f;
             float cy = n.y + n.h * 0.5f;
-            if (Math.hypot(cx - n.anchorX, cy - n.anchorY) > (n.hovered ? 26 : 16)) {
-                Gfx.smoothLine(ctx, n.anchorX, n.anchorY, cx, cy, Theme.alpha(n.accent, 0.30f), 0.85f);
+            if (Math.hypot(cx - n.anchorX, cy - n.anchorY) > (n.hovered ? 28 : 18)) {
+                Gfx.smoothLine(ctx, n.anchorX, n.anchorY, cx, cy, Theme.alpha(n.accent, 0.28f), 0.85f);
                 Gfx.rect(ctx, (int) Math.round(n.anchorX) - 1, (int) Math.round(n.anchorY) - 1, 2, 2,
-                        Theme.alpha(n.accent, 0.80f));
+                        Theme.alpha(n.accent, 0.78f));
             }
 
-            float rimA = n.active ? (0.62f + 0.28f * pulse) : (n.hovered ? 0.80f : 0.42f);
-            Gfx.roundRect(ctx, n.x, n.y, n.w, n.h, 4, Theme.alpha(Theme.BG_MAIN, n.hovered ? 0.94f : 0.82f));
+            float rimA = n.active ? (0.60f + 0.28f * pulse) : (n.hovered ? 0.78f : 0.36f);
+            Gfx.roundRect(ctx, n.x, n.y, n.w, n.h, 4, Theme.alpha(0xFF0B0E14, n.hovered ? 0.92f : 0.80f));
             Gfx.roundBorder(ctx, n.x, n.y, n.w, n.h, 4, Theme.alpha(n.accent, rimA));
-            Gfx.rect(ctx, n.x + 3, n.y + (n.hovered ? 5 : 4), 2, n.hovered ? 6 : 5, n.accent);
 
             if (n.hovered) {
-                Gfx.text(ctx, n.line1, n.x + 8, n.y + 3, Theme.WHITE);
-                Gfx.text(ctx, n.line2, n.x + 8, n.y + 13, n.active ? n.accent : Theme.SILVER);
-                Gfx.text(ctx, n.line3, n.x + 8, n.y + 23, Theme.MUTED);
+                Gfx.roundRect(ctx, n.x + 4, n.y + 5, 2, 6, 1, n.accent);
+                Gfx.text(ctx, n.line1, n.x + 9, n.y + 3, Theme.WHITE);
+                Gfx.text(ctx, n.line2, n.x + 9, n.y + 13, n.active ? n.accent : Theme.SILVER);
+                Gfx.text(ctx, n.line3, n.x + 9, n.y + 23, Theme.MUTED);
             } else {
-                Gfx.text(ctx, n.line1, n.x + 8, n.y + 3, n.active ? Theme.WHITE : Theme.SILVER);
+                Gfx.roundRect(ctx, n.x + 4, n.y + 4, 4, 4, 2, n.accent);
+                Gfx.text(ctx, n.line1, n.x + 11, n.y + 3, n.active ? Theme.WHITE : Theme.SILVER);
             }
         }
     }
@@ -1617,7 +1837,10 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         String title = "REDSTONE";
         String meta;
         int metaCol;
-        if (clockCount > 0) {
+        if (!WorldProjection.isValid()) {
+            meta = "~FOV";
+            metaCol = 0xFFFFB454;
+        } else if (clockCount > 0) {
             meta = clockCount + " CLOCK";
             metaCol = pulseCol;
         } else if (activeCount > 0) {
@@ -1631,13 +1854,13 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
             metaCol = Theme.MUTED;
         }
 
-        int minW = Gfx.width(title) + 20 + Gfx.width(meta);
+        int minW = Gfx.width(title) + 28 + Gfx.width(meta);
         String[] lefts = new String[rows];
         String[] rights = new String[rows];
         boolean[] acts = new boolean[rows];
 
-        double px = mc.player.getX();
-        double pz = mc.player.getZ();
+        double px = lastCamValid ? lastCamX : mc.player.getX();
+        double pz = lastCamValid ? lastCamZ : mc.player.getZ();
         for (int i = 0; i < rows; i++) {
             Contraption c = contraptions.get(i);
             lefts[i] = c.title + (c.totalBlocks > 1 ? " ×" + c.totalBlocks : "");
@@ -1653,7 +1876,8 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         float bgAlpha = 0.85f + 0.10f * Theme.blend();
 
         Gfx.bubbleCard(ctx, x, y, w, h, 8, Theme.cardBg(bgAlpha), accent);
-        Gfx.text(ctx, title, x + 7, y + 5, Theme.WHITE);
+        Gfx.roundRect(ctx, x + 7, y + 6, 4, 4, 2, activeCount > 0 ? pulseCol : accent);
+        Gfx.text(ctx, title, x + 14, y + 5, Theme.WHITE);
         Gfx.textRight(ctx, meta, x + w - 7, y + 5, metaCol);
         Gfx.rect(ctx, x + 6, y + 16, w - 12, 1, Theme.alpha(Theme.BORDER, 0.35f));
 
@@ -1670,7 +1894,7 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         int ry = y + 20;
         for (int i = 0; i < rows; i++) {
             int pip = acts[i] ? pulseCol : Theme.alpha(baseIdle, 0.72f);
-            Gfx.rect(ctx, x + 6, ry + 1, 2, 7, pip);
+            Gfx.roundRect(ctx, x + 6, ry + 2, 2, 6, 1, pip);
             Gfx.text(ctx, lefts[i], x + 11, ry, Theme.WHITE);
             Gfx.textRight(ctx, rights[i], x + w - 7, ry, acts[i] ? pulseCol : Theme.SILVER);
             ry += 11;
@@ -1713,6 +1937,10 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
     }
 
     private static int clamp(int v, int lo, int hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    private static double clampD(double v, double lo, double hi) {
         return v < lo ? lo : (v > hi ? hi : v);
     }
 }
