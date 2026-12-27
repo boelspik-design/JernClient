@@ -6,7 +6,6 @@ import com.jernclient.gui.Gfx;
 import com.jernclient.gui.Theme;
 import com.jernclient.render.Gate;
 import com.jernclient.render.HudOverlay;
-import com.jernclient.render.Overlay3D;
 import com.jernclient.setting.BoolSetting;
 import com.jernclient.setting.ColorSetting;
 import com.jernclient.setting.ModeSetting;
@@ -14,11 +13,17 @@ import com.jernclient.setting.NumberSetting;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
+import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.option.Perspective;
+import net.minecraft.entity.Entity;
 import net.minecraft.state.property.Properties;
+import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.RaycastContext;
 import net.minecraft.world.World;
 import net.minecraft.world.chunk.ChunkSection;
 import net.minecraft.world.chunk.WorldChunk;
@@ -31,130 +36,251 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * Clean Redstone Tracker with white 3D fills/outlines/tracers, crafting table & crafter support,
- * real-time activation/motion detection, smooth red pulse blinking, cluster badges, and HUD card.
+ * High-performance Redstone Tracker with per-type switches, full-height multi-chunk spiral scanning,
+ * 3D greedy cuboid merging, run-length batched face fills, accurate contraption classification,
+ * clock/motion detection, and Freecam-safe near-camera fading & clipping.
  */
 public final class RedstoneTrackerModule extends Module implements HudOverlay {
-    private static final double NEAR_Z = 0.2;
-    private static final long SCAN_BUDGET_NS = 2_000_000L; // Hard 2ms/tick budget keeps FPS high
-    private static final int[] DX = {1, -1, 0, 0, 0, 0};
-    private static final int[] DY = {0, 0, 1, -1, 0, 0};
-    private static final int[] DZ = {0, 0, 0, 0, 1, -1};
+    private static final double NEAR = 0.35; // Prevents close Freecam corners from exploding across the viewport
+    private static final double[] CLIP_OFF = {-0.1, 0.1};
+    private static final long SCAN_BUDGET_NS = 1_200_000L; // Hard 1.2ms/tick budget prevents frame spikes
+    private static final long FULL_RESCAN_NEAR_MS = 2_500L;
+    private static final long FULL_RESCAN_FAR_MS = 6_500L;
+    private static final int MAX_FILL_RECTS = 1400;
+    private static final double MAX_FILL_DIST_SQ = 56.0 * 56.0;
+    private static final double FLAT_SLAB_HEIGHT = 0.14;
 
-    private enum Kind {
-        REDSTONE_BLOCK(4, "Redstone Block", "RB"),
-        CRAFTER(3, "Crafter", "CRAFTER"),
-        CRAFTING_TABLE(3, "Crafting Table", "TABLE"),
-        COMPONENT(2, "Redstone", "RED"),
-        DUST_OR_UTIL(1, "Redstone Wire", "WIRE");
+    private static final int[] DX6 = {1, -1, 0, 0, 0, 0};
+    private static final int[] DY6 = {0, 0, 1, -1, 0, 0};
+    private static final int[] DZ6 = {0, 0, 0, 0, 1, -1};
+    private static final int[][] EDGES = {
+            {0, 1}, {1, 2}, {2, 3}, {3, 0},
+            {4, 5}, {5, 6}, {6, 7}, {7, 4},
+            {0, 4}, {1, 5}, {2, 6}, {3, 7}
+    };
+    private static final int[][] FACES = {
+            {0, 1, 2, 3}, // -Y bottom
+            {4, 5, 6, 7}, // +Y top
+            {0, 1, 5, 4}, // -Z north
+            {3, 2, 6, 7}, // +Z south
+            {0, 3, 7, 4}, // -X west
+            {1, 2, 6, 5}  // +X east
+    };
+    private static final float[] FACE_SHADE = {0.68f, 1.00f, 0.86f, 0.86f, 0.78f, 0.78f};
 
+    private enum Cat {
+        REDSTONE_BLOCK(0, 6, 0xFFF2F5FA, "Redstone Blk"),
+        PISTONS(1, 5, 0xFF8BE4FF, "Piston"),
+        CRAFTERS(2, 5, 0xFFFFB454, "Crafter"),
+        LOGIC(3, 4, 0xFFFFD875, "Logic"),
+        DISPENSERS(4, 4, 0xFFD0D8E5, "Dispenser"),
+        TRIGGERS(5, 3, 0xFFB5C3D6, "Trigger"),
+        TORCHES(6, 2, 0xFFFF9B6A, "Torch/Lamp"),
+        DUST(7, 2, 0xFFD9DEE7, "Dust"),
+        HOPPERS(8, 2, 0xFF9AA7B8, "Hopper"),
+        RAILS_SLIME(9, 2, 0xFF9EE6B2, "Rail/Slime"),
+        CRAFTING_TABLES(10, 1, 0xFFC7B89E, "Crafting Table");
+
+        final int bit;
         final int priority;
-        final String fullName;
-        final String shortName;
+        final int codedColor;
+        final String label;
 
-        Kind(int priority, String fullName, String shortName) {
+        Cat(int bit, int priority, int codedColor, String label) {
+            this.bit = 1 << bit;
             this.priority = priority;
-            this.fullName = fullName;
-            this.shortName = shortName;
+            this.codedColor = codedColor;
+            this.label = label;
         }
     }
 
-    private static final Map<Block, Kind> REGISTRY = buildRegistry();
+    private static final Map<Block, Cat> REGISTRY = buildRegistry();
 
-    private static Map<Block, Kind> buildRegistry() {
-        Map<Block, Kind> m = new IdentityHashMap<>();
-        // Core targets
-        m.put(Blocks.REDSTONE_BLOCK, Kind.REDSTONE_BLOCK);
-        m.put(Blocks.CRAFTER, Kind.CRAFTER);
-        m.put(Blocks.CRAFTING_TABLE, Kind.CRAFTING_TABLE);
+    private static Map<Block, Cat> buildRegistry() {
+        Map<Block, Cat> m = new IdentityHashMap<>(64);
+        m.put(Blocks.REDSTONE_BLOCK, Cat.REDSTONE_BLOCK);
 
-        // Core active redstone components
-        m.put(Blocks.OBSERVER, Kind.COMPONENT);
-        m.put(Blocks.PISTON, Kind.COMPONENT);
-        m.put(Blocks.STICKY_PISTON, Kind.COMPONENT);
-        m.put(Blocks.MOVING_PISTON, Kind.COMPONENT);
-        m.put(Blocks.PISTON_HEAD, Kind.COMPONENT);
-        m.put(Blocks.REPEATER, Kind.COMPONENT);
-        m.put(Blocks.COMPARATOR, Kind.COMPONENT);
-        m.put(Blocks.DISPENSER, Kind.COMPONENT);
-        m.put(Blocks.DROPPER, Kind.COMPONENT);
-        m.put(Blocks.REDSTONE_TORCH, Kind.COMPONENT);
-        m.put(Blocks.REDSTONE_WALL_TORCH, Kind.COMPONENT);
-        m.put(Blocks.REDSTONE_LAMP, Kind.COMPONENT);
-        m.put(Blocks.TARGET, Kind.COMPONENT);
-        m.put(Blocks.LEVER, Kind.COMPONENT);
-        m.put(Blocks.DAYLIGHT_DETECTOR, Kind.COMPONENT);
-        m.put(Blocks.SCULK_SENSOR, Kind.COMPONENT);
-        m.put(Blocks.CALIBRATED_SCULK_SENSOR, Kind.COMPONENT);
-        m.put(Blocks.TRIPWIRE_HOOK, Kind.COMPONENT);
-        m.put(Blocks.NOTE_BLOCK, Kind.COMPONENT);
-        m.put(Blocks.TRAPPED_CHEST, Kind.COMPONENT);
-        m.put(Blocks.IRON_DOOR, Kind.COMPONENT);
-        m.put(Blocks.IRON_TRAPDOOR, Kind.COMPONENT);
-        m.put(Blocks.COPPER_BULB, Kind.COMPONENT);
-        m.put(Blocks.EXPOSED_COPPER_BULB, Kind.COMPONENT);
-        m.put(Blocks.WEATHERED_COPPER_BULB, Kind.COMPONENT);
-        m.put(Blocks.OXIDIZED_COPPER_BULB, Kind.COMPONENT);
-        m.put(Blocks.WAXED_COPPER_BULB, Kind.COMPONENT);
-        m.put(Blocks.WAXED_EXPOSED_COPPER_BULB, Kind.COMPONENT);
-        m.put(Blocks.WAXED_WEATHERED_COPPER_BULB, Kind.COMPONENT);
-        m.put(Blocks.WAXED_OXIDIZED_COPPER_BULB, Kind.COMPONENT);
+        m.put(Blocks.PISTON, Cat.PISTONS);
+        m.put(Blocks.STICKY_PISTON, Cat.PISTONS);
+        m.put(Blocks.MOVING_PISTON, Cat.PISTONS);
+        m.put(Blocks.PISTON_HEAD, Cat.PISTONS);
+        m.put(Blocks.OBSERVER, Cat.PISTONS);
 
-        // Dust, hoppers, slime/honey, and rails (toggleable via Track Dust & Rails)
-        m.put(Blocks.REDSTONE_WIRE, Kind.DUST_OR_UTIL);
-        m.put(Blocks.HOPPER, Kind.DUST_OR_UTIL);
-        m.put(Blocks.SLIME_BLOCK, Kind.DUST_OR_UTIL);
-        m.put(Blocks.HONEY_BLOCK, Kind.DUST_OR_UTIL);
-        m.put(Blocks.POWERED_RAIL, Kind.DUST_OR_UTIL);
-        m.put(Blocks.DETECTOR_RAIL, Kind.DUST_OR_UTIL);
-        m.put(Blocks.ACTIVATOR_RAIL, Kind.DUST_OR_UTIL);
+        m.put(Blocks.CRAFTER, Cat.CRAFTERS);
+        m.put(Blocks.CRAFTING_TABLE, Cat.CRAFTING_TABLES);
+
+        m.put(Blocks.REPEATER, Cat.LOGIC);
+        m.put(Blocks.COMPARATOR, Cat.LOGIC);
+
+        m.put(Blocks.DISPENSER, Cat.DISPENSERS);
+        m.put(Blocks.DROPPER, Cat.DISPENSERS);
+
+        m.put(Blocks.REDSTONE_WIRE, Cat.DUST);
+        m.put(Blocks.HOPPER, Cat.HOPPERS);
+
+        m.put(Blocks.REDSTONE_TORCH, Cat.TORCHES);
+        m.put(Blocks.REDSTONE_WALL_TORCH, Cat.TORCHES);
+        m.put(Blocks.REDSTONE_LAMP, Cat.TORCHES);
+        m.put(Blocks.COPPER_BULB, Cat.TORCHES);
+        m.put(Blocks.EXPOSED_COPPER_BULB, Cat.TORCHES);
+        m.put(Blocks.WEATHERED_COPPER_BULB, Cat.TORCHES);
+        m.put(Blocks.OXIDIZED_COPPER_BULB, Cat.TORCHES);
+        m.put(Blocks.WAXED_COPPER_BULB, Cat.TORCHES);
+        m.put(Blocks.WAXED_EXPOSED_COPPER_BULB, Cat.TORCHES);
+        m.put(Blocks.WAXED_WEATHERED_COPPER_BULB, Cat.TORCHES);
+        m.put(Blocks.WAXED_OXIDIZED_COPPER_BULB, Cat.TORCHES);
+
+        m.put(Blocks.TARGET, Cat.TRIGGERS);
+        m.put(Blocks.LEVER, Cat.TRIGGERS);
+        m.put(Blocks.DAYLIGHT_DETECTOR, Cat.TRIGGERS);
+        m.put(Blocks.SCULK_SENSOR, Cat.TRIGGERS);
+        m.put(Blocks.CALIBRATED_SCULK_SENSOR, Cat.TRIGGERS);
+        m.put(Blocks.TRIPWIRE_HOOK, Cat.TRIGGERS);
+        m.put(Blocks.NOTE_BLOCK, Cat.TRIGGERS);
+        m.put(Blocks.TRAPPED_CHEST, Cat.TRIGGERS);
+        m.put(Blocks.IRON_DOOR, Cat.TRIGGERS);
+        m.put(Blocks.IRON_TRAPDOOR, Cat.TRIGGERS);
+
+        m.put(Blocks.SLIME_BLOCK, Cat.RAILS_SLIME);
+        m.put(Blocks.HONEY_BLOCK, Cat.RAILS_SLIME);
+        m.put(Blocks.POWERED_RAIL, Cat.RAILS_SLIME);
+        m.put(Blocks.DETECTOR_RAIL, Cat.RAILS_SLIME);
+        m.put(Blocks.ACTIVATOR_RAIL, Cat.RAILS_SLIME);
         return m;
     }
 
-    // Settings
-    private final NumberSetting radius = add(new NumberSetting("Scan Radius", 48, 16, 96, 8));
-    private final NumberSetting maxTargets = add(new NumberSetting("Max Targets", 160, 20, 320, 20));
-    private final ColorSetting idleColor = add(new ColorSetting("Highlight Color", 0xFFFFFFFF));
-    private final ColorSetting activeColor = add(new ColorSetting("Active Color", 0xFFFF2E3B));
-    private final BoolSetting boxFill = add(new BoolSetting("Fill Box", true));
-    private final NumberSetting fillOpacity = add(new NumberSetting("Fill Opacity", 0.24, 0.05, 0.65, 0.05));
-    private final BoolSetting outline = add(new BoolSetting("Outline", true));
-    private final NumberSetting lineWidth = add(new NumberSetting("Thickness", 2, 1, 4, 1));
-    private final BoolSetting softGlow = add(new BoolSetting("Soft Glow", true));
-    private final BoolSetting showTracers = add(new BoolSetting("Tracers", true));
-    private final ModeSetting tracerOrigin = add(new ModeSetting("Tracer Origin", "Crosshair", "Crosshair", "Bottom", "Top"));
-    private final NumberSetting maxTracers = add(new NumberSetting("Max Tracers", 6, 1, 20, 1));
+    // Per-type tracking switches
+    private final BoolSetting tRedstoneBlock = add(new BoolSetting("Redstone Blocks", true));
+    private final BoolSetting tPistons = add(new BoolSetting("Pistons & Observers", true));
+    private final BoolSetting tLogic = add(new BoolSetting("Repeaters & Comp", true));
+    private final BoolSetting tCrafters = add(new BoolSetting("Crafters", true));
+    private final BoolSetting tCraftingTables = add(new BoolSetting("Crafting Tables", false));
+    private final BoolSetting tDispensers = add(new BoolSetting("Dispensers & Drop", true));
+    private final BoolSetting tDust = add(new BoolSetting("Redstone Dust", true));
+    private final BoolSetting tTorches = add(new BoolSetting("Torches & Lamps", true));
+    private final BoolSetting tTriggers = add(new BoolSetting("Triggers & Sensors", true));
+    private final BoolSetting tHoppers = add(new BoolSetting("Hoppers", false));
+    private final BoolSetting tRailsSlime = add(new BoolSetting("Rails & Slime", false));
+
+    // Scan & render limits
+    private final NumberSetting chunkRange = add(new NumberSetting("Range (chunks)", 6, 2, 12, 1));
+    private final NumberSetting maxBoxes = add(new NumberSetting("Max Render Boxes", 160, 20, 400, 20));
+    private final NumberSetting nearFade = add(new NumberSetting("Near Fade (m)", 2.4, 0.5, 6.0, 0.2));
+
+    // Visual styling
+    private final ModeSetting renderStyle = add(new ModeSetting("Style", "Clean Box", "Clean Box", "Brackets", "Wireframe"));
+    private final ModeSetting fillMode = add(new ModeSetting("Fill Mode", "Subtle", "Subtle", "Active Only", "Off"));
+    private final NumberSetting fillOpacity = add(new NumberSetting("Fill Opacity", 0.16, 0.04, 0.50, 0.02));
+    private final NumberSetting lineWidth = add(new NumberSetting("Line Width", 1.2, 0.8, 3.0, 0.2));
+    private final ModeSetting colorMode = add(new ModeSetting("Color Mode", "Clean White", "Clean White", "Type Coded"));
+    private final ColorSetting idleColor = add(new ColorSetting("Idle Color", 0xFFFFFFFF));
+    private final ColorSetting activeColor = add(new ColorSetting("Active Color", 0xFFFF2F3E));
+
+    // Activation pulse detection
     private final BoolSetting blinkActive = add(new BoolSetting("Blink Active", true));
-    private final ModeSetting blinkMode = add(new ModeSetting("Blink Trigger", "Always Active", "Always Active", "State Change"));
-    private final NumberSetting blinkSpeed = add(new NumberSetting("Blink Speed", 6.0, 1.0, 14.0, 0.5));
-    private final NumberSetting activeHoldSec = add(new NumberSetting("Active Hold (s)", 4.0, 1.0, 15.0, 0.5));
-    private final BoolSetting trackCrafting = add(new BoolSetting("Track Crafting", true));
-    private final BoolSetting trackDust = add(new BoolSetting("Track Dust & Rails", true));
+    private final ModeSetting blinkMode = add(new ModeSetting("Blink Trigger", "Smart Live", "Smart Live", "State Change", "Always Active"));
+    private final NumberSetting blinkSpeed = add(new NumberSetting("Blink Speed", 4.5, 1.0, 12.0, 0.5));
+    private final NumberSetting activeHoldSec = add(new NumberSetting("Active Hold (s)", 3.5, 0.5, 12.0, 0.5));
+
+    // Tracers, labels & HUD
+    private final BoolSetting showTracers = add(new BoolSetting("Tracers", true));
+    private final ModeSetting tracerOrigin = add(new ModeSetting("Tracer Origin", "Bottom", "Bottom", "Crosshair", "Top"));
+    private final BoolSetting hideBehindTracers = add(new BoolSetting("Hide Behind Tracers", true));
+    private final BoolSetting activeTracersOnly = add(new BoolSetting("Active Tracers Only", false));
+    private final NumberSetting maxTracers = add(new NumberSetting("Max Tracers", 4, 1, 12, 1));
     private final BoolSetting showLabels = add(new BoolSetting("Labels", true));
-    private final NumberSetting maxLabels = add(new NumberSetting("Max Labels", 8, 1, 20, 1));
+    private final NumberSetting maxLabels = add(new NumberSetting("Max Labels", 6, 1, 16, 1));
     private final BoolSetting showHud = add(new BoolSetting("Show HUD", true));
     private final NumberSetting hudX = add(new NumberSetting("HUD X", 6, 0, 1200, 4));
-    private final NumberSetting hudY = add(new NumberSetting("HUD Y", 210, 0, 800, 4));
+    private final NumberSetting hudY = add(new NumberSetting("HUD Y", 112, 0, 800, 4));
 
-    private record Entry(int x, int y, int z, long key, Kind kind, Block block, double dist, boolean active) {}
+    private static final class BlockNode {
+        final int x, y, z;
+        final long key;
+        final Cat cat;
+        final boolean flat;
+        Block block;
+        boolean powered;
+        boolean liveActive;
+        long activeUntilMs;
+        long lastFlipMs;
+        int recentFlips;
+        int stamp;
 
-    private static final class Group {
-        final List<Entry> blocks = new ArrayList<>();
-        Kind leadKind = Kind.DUST_OR_UTIL;
-        boolean hasRedstoneBlock;
-        boolean hasCrafter;
-        boolean hasCraftingTable;
-        boolean active;
+        BlockNode(int x, int y, int z, long key, Cat cat, boolean flat, Block block, boolean powered) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.key = key;
+            this.cat = cat;
+            this.flat = flat;
+            this.block = block;
+            this.powered = powered;
+        }
+    }
+
+    private static final class ChunkRecord {
+        final long chunkKey;
+        final int cx, cz;
+        final Map<Long, BlockNode> nodeMap = new HashMap<>();
+        final List<BlockNode> nodes = new ArrayList<>();
+        final List<MergedBox> boxes = new ArrayList<>();
+        boolean fullScanned;
+        boolean dirtyMesh = true;
+        long lastFullScanMs;
+
+        ChunkRecord(long chunkKey, int cx, int cz) {
+            this.chunkKey = chunkKey;
+            this.cx = cx;
+            this.cz = cz;
+        }
+    }
+
+    private static final class MergedBox {
+        final double x0, y0, z0, x1, y1, z1;
+        final double cx, cy, cz;
+        final Cat cat;
+        final boolean flat;
+        final boolean active;
+        double distSq;
+
+        MergedBox(int bx0, int by0, int bz0, int bx1, int by1, int bz1, Cat cat, boolean flat, boolean active) {
+            this.x0 = bx0;
+            this.y0 = by0;
+            this.z0 = bz0;
+            this.x1 = bx1;
+            this.y1 = flat ? (by0 + FLAT_SLAB_HEIGHT) : by1;
+            this.z1 = bz1;
+            this.cx = (this.x0 + this.x1) * 0.5;
+            this.cy = (this.y0 + this.y1) * 0.5;
+            this.cz = (this.z0 + this.z1) * 0.5;
+            this.cat = cat;
+            this.flat = flat;
+            this.active = active;
+        }
+    }
+
+    private static final class Contraption {
+        final boolean tableOnly;
+        int totalBlocks;
+        int rbCount, pistonCount, observerCount, crafterCount, logicCount, dispenserCount, dustCount, tableCount, hopperCount, otherCount;
         int activeCount;
+        boolean active;
+        boolean clock;
+        long lastFlipMs;
         double cx, cy, cz;
         int minY = Integer.MAX_VALUE;
         int maxY = Integer.MIN_VALUE;
         int anchorX, anchorY, anchorZ;
+        Cat leadCat = Cat.CRAFTING_TABLES;
         double dist;
+        String title = "";
+        String breakdown = "";
     }
 
     private static final class LabelNode {
@@ -182,30 +308,399 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         }
     }
 
-    private final Map<Long, List<Entry>> chunkHits = new HashMap<>();
-    private final Set<Long> scannedChunks = new HashSet<>();
-    private final Set<Long> knownRedstoneBlocks = new HashSet<>();
-    private final Map<Long, Boolean> lastPowerState = new HashMap<>();
-    private final Map<Long, Long> activeUntilMs = new HashMap<>();
+    /** Zero-allocation camera helper with Freecam-safe near-plane clipping and run-length face batching. */
+    private static final class Cam {
+        double cx, cy, cz;
+        double fx, fy, fz, rx, rz, ux, uy, uz;
+        double invTanHalf, invTanHalfAspect;
+        int w, h;
+        double halfW, halfH;
+        int fillRectBudget;
 
-    private volatile List<Entry> cache = List.of();
-    private volatile List<Group> groups = List.of();
+        final double[] px8 = new double[8];
+        final double[] py8 = new double[8];
+        final double[] pz8 = new double[8];
+        final double[] sx8 = new double[8];
+        final double[] sy8 = new double[8];
+        final double[] clipX = new double[8];
+        final double[] clipY = new double[8];
+        final double[] clipZ = new double[8];
+        final double[] polyX = new double[8];
+        final double[] polyY = new double[8];
+        final boolean[] front = new boolean[6];
 
-    private List<int[]> spiralOffsets = new ArrayList<>();
-    private int lastChunkRange = -1;
-    private int scanCursor = 0;
-    private int tickCounter = 0;
-    private int lastRadius = -1;
-    private int lastMaxTargets = -1;
-    private boolean lastTrackCrafting = true;
-    private boolean lastTrackDust = true;
-    private int lastPX, lastPY, lastPZ;
-    private boolean cacheDirty = true;
+        boolean init(MinecraftClient mc, float tickDelta) {
+            Entity e = mc.getCameraEntity();
+            if (e == null) return false;
+
+            Perspective p = mc.options.getPerspective();
+            float yawDeg = e.getYaw(tickDelta);
+            float pitchDeg = e.getPitch(tickDelta);
+            boolean third = (e == mc.player) && !p.isFirstPerson();
+            if (third && p.isFrontView()) {
+                yawDeg += 180.0f;
+                pitchDeg = -pitchDeg;
+            }
+
+            Vec3d pos = e.getCameraPosVec(tickDelta);
+            if (third && mc.world != null) {
+                double yr = Math.toRadians(yawDeg);
+                double pr = Math.toRadians(pitchDeg);
+                double fwdX = -Math.sin(yr) * Math.cos(pr);
+                double fwdY = -Math.sin(pr);
+                double fwdZ = Math.cos(yr) * Math.cos(pr);
+                pos = clipThirdPerson(mc.world, e, pos, fwdX, fwdY, fwdZ);
+            }
+
+            this.cx = pos.x;
+            this.cy = pos.y;
+            this.cz = pos.z;
+
+            double yaw = Math.toRadians(yawDeg);
+            double pitch = Math.toRadians(pitchDeg);
+            this.fx = -Math.sin(yaw) * Math.cos(pitch);
+            this.fy = -Math.sin(pitch);
+            this.fz = Math.cos(yaw) * Math.cos(pitch);
+            this.rx = -Math.cos(yaw);
+            this.rz = -Math.sin(yaw);
+            this.ux = -rz * fy;
+            this.uy = rz * fx - rx * fz;
+            this.uz = rx * fy;
+
+            this.w = mc.getWindow().getScaledWidth();
+            this.h = mc.getWindow().getScaledHeight();
+            this.halfW = w * 0.5;
+            this.halfH = h * 0.5;
+            double tanHalf = Math.tan(Math.toRadians(mc.options.getFov().getValue()) * 0.5);
+            double aspect = w / (double) Math.max(1, h);
+            this.invTanHalf = 1.0 / tanHalf;
+            this.invTanHalfAspect = 1.0 / (tanHalf * aspect);
+            this.fillRectBudget = MAX_FILL_RECTS;
+            return true;
+        }
+
+        private static Vec3d clipThirdPerson(World world, Entity e, Vec3d eye, double fx, double fy, double fz) {
+            double dist = 4.0;
+            for (int i = 0; i < 8; i++) {
+                double ox = CLIP_OFF[i & 1];
+                double oy = CLIP_OFF[(i >> 1) & 1];
+                double oz = CLIP_OFF[(i >> 2) & 1];
+                Vec3d s = new Vec3d(eye.x + ox, eye.y + oy, eye.z + oz);
+                Vec3d t = new Vec3d(s.x - fx * dist, s.y - fy * dist, s.z - fz * dist);
+                HitResult hr = world.raycast(new RaycastContext(
+                        s, t, RaycastContext.ShapeType.VISUAL, RaycastContext.FluidHandling.NONE, e
+                ));
+                if (hr.getType() != HitResult.Type.MISS) {
+                    double d = hr.getPos().distanceTo(s);
+                    if (d < dist) dist = d;
+                }
+            }
+            return new Vec3d(eye.x - fx * dist, eye.y - fy * dist, eye.z - fz * dist);
+        }
+
+        /** Writes {screenX, screenY, depth} into out[0..2]; returns false if behind NEAR. */
+        boolean projectTo(double x, double y, double z, double[] out) {
+            double dx = x - cx, dy = y - cy, dz = z - cz;
+            double pz = dx * fx + dy * fy + dz * fz;
+            if (pz <= NEAR) return false;
+            double px = dx * rx + dz * rz;
+            double py = dx * ux + dy * uy + dz * uz;
+            double sx = (px / pz * invTanHalfAspect * 0.5 + 0.5) * w;
+            double sy = (0.5 - py / pz * invTanHalf * 0.5) * h;
+            if (!finite(sx) || !finite(sy)) return false;
+            out[0] = sx;
+            out[1] = sy;
+            out[2] = pz;
+            return true;
+        }
+
+        void drawClipped2D(DrawContext ctx, double sx0, double sy0, double sx1, double sy1, int col, float thick) {
+            if (((col >>> 24) & 0xFF) < 3) return;
+            if (!finite(sx0) || !finite(sy0) || !finite(sx1) || !finite(sy1)) return;
+            double pad = Math.max(2.0, thick);
+            double minX = -pad, maxX = w + pad, minY = -pad, maxY = h + pad;
+            double dx = sx1 - sx0, dy = sy1 - sy0;
+            double t0 = 0.0, t1 = 1.0;
+
+            if (Math.abs(dx) < 1e-9) {
+                if (sx0 < minX || sx0 > maxX) return;
+            } else {
+                double r0 = (minX - sx0) / dx, r1 = (maxX - sx0) / dx;
+                if (dx > 0.0) { if (r0 > t0) t0 = r0; if (r1 < t1) t1 = r1; }
+                else { if (r1 > t0) t0 = r1; if (r0 < t1) t1 = r0; }
+                if (t0 > t1) return;
+            }
+            if (Math.abs(dy) < 1e-9) {
+                if (sy0 < minY || sy0 > maxY) return;
+            } else {
+                double r0 = (minY - sy0) / dy, r1 = (maxY - sy0) / dy;
+                if (dy > 0.0) { if (r0 > t0) t0 = r0; if (r1 < t1) t1 = r1; }
+                else { if (r1 > t0) t0 = r1; if (r0 < t1) t1 = r0; }
+                if (t0 > t1) return;
+            }
+            double cx0 = sx0 + dx * t0, cy0 = sy0 + dy * t0;
+            double cx1 = sx0 + dx * t1, cy1 = sy0 + dy * t1;
+            if (Math.hypot(cx1 - cx0, cy1 - cy0) < 0.75) return;
+            Gfx.smoothLine(ctx, cx0, cy0, cx1, cy1, col, thick);
+        }
+
+        void drawEdgeCam(DrawContext ctx, double ax, double ay, double az, double bx, double by, double bz, int col, float thick) {
+            boolean aIn = az > NEAR, bIn = bz > NEAR;
+            if (!aIn && !bIn) return;
+            if (!aIn) {
+                double t = (NEAR - az) / (bz - az);
+                ax += (bx - ax) * t; ay += (by - ay) * t; az = NEAR;
+            } else if (!bIn) {
+                double t = (NEAR - bz) / (az - bz);
+                bx += (ax - bx) * t; by += (ay - by) * t; bz = NEAR;
+            }
+            double sx0 = (ax / az * invTanHalfAspect * 0.5 + 0.5) * w;
+            double sy0 = (0.5 - ay / az * invTanHalf * 0.5) * h;
+            double sx1 = (bx / bz * invTanHalfAspect * 0.5 + 0.5) * w;
+            double sy1 = (0.5 - by / bz * invTanHalf * 0.5) * h;
+            drawClipped2D(ctx, sx0, sy0, sx1, sy1, col, thick);
+        }
+
+        void drawLineWorld(DrawContext ctx, double x0, double y0, double z0, double x1, double y1, double z1, int col, float thick) {
+            double dx0 = x0 - cx, dy0 = y0 - cy, dz0 = z0 - cz;
+            double dx1 = x1 - cx, dy1 = y1 - cy, dz1 = z1 - cz;
+            drawEdgeCam(ctx,
+                    dx0 * rx + dz0 * rz, dx0 * ux + dy0 * uy + dz0 * uz, dx0 * fx + dy0 * fy + dz0 * fz,
+                    dx1 * rx + dz1 * rz, dx1 * ux + dy1 * uy + dz1 * uz, dx1 * fx + dy1 * fy + dz1 * fz,
+                    col, thick);
+        }
+
+        void drawTracer(DrawContext ctx, String origin, double x, double y, double z,
+                        int col, float thick, boolean hideBehind) {
+            if (((col >>> 24) & 0xFF) < 3) return;
+            double dx = x - cx, dy = y - cy, dz = z - cz;
+            double pz = dx * fx + dy * fy + dz * fz;
+            if (pz <= NEAR && hideBehind) return;
+
+            double px = dx * rx + dz * rz;
+            double py = dx * ux + dy * uy + dz * uz;
+            double ox = halfW;
+            double oy = "Bottom".equals(origin) ? (h - 2) : ("Top".equals(origin) ? 2 : halfH);
+            double tx, ty;
+            if (pz > NEAR) {
+                tx = (px / pz * invTanHalfAspect * 0.5 + 0.5) * w;
+                ty = (0.5 - py / pz * invTanHalf * 0.5) * h;
+            } else {
+                double len = Math.hypot(px, py);
+                if (len < 1e-6) { tx = halfW; ty = h; }
+                else {
+                    double span = w + h;
+                    tx = halfW + (px / len) * span;
+                    ty = halfH - (py / len) * span;
+                }
+            }
+            drawClipped2D(ctx, ox, oy, tx, ty, col, thick);
+        }
+
+        /** Draws a merged 3D cuboid with optional run-length batched shaded faces and clean edges or brackets. */
+        void drawBox(DrawContext ctx, MergedBox b, boolean doFill, boolean bracketsOnly,
+                     int fillCol, int outCol, float thick) {
+            double dx0 = b.x0 - cx, dy0 = b.y0 - cy, dz0 = b.z0 - cz;
+            double dx1 = b.x1 - cx, dy1 = b.y1 - cy, dz1 = b.z1 - cz;
+
+            boolean anyIn = false, allIn = true;
+            double minX = Double.POSITIVE_INFINITY, maxX = Double.NEGATIVE_INFINITY;
+            double minY = Double.POSITIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY;
+
+            for (int i = 0; i < 8; i++) {
+                double dx = (i == 1 || i == 2 || i == 5 || i == 6) ? dx1 : dx0;
+                double dy = (i >= 4) ? dy1 : dy0;
+                double dz = (i == 2 || i == 3 || i == 6 || i == 7) ? dz1 : dz0;
+                double px = dx * rx + dz * rz;
+                double py = dx * ux + dy * uy + dz * uz;
+                double pz = dx * fx + dy * fy + dz * fz;
+                px8[i] = px; py8[i] = py; pz8[i] = pz;
+                if (pz > NEAR) {
+                    anyIn = true;
+                    double sx = (px / pz * invTanHalfAspect * 0.5 + 0.5) * w;
+                    double sy = (0.5 - py / pz * invTanHalf * 0.5) * h;
+                    sx8[i] = sx; sy8[i] = sy;
+                    if (sx < minX) minX = sx;
+                    if (sx > maxX) maxX = sx;
+                    if (sy < minY) minY = sy;
+                    if (sy > maxY) maxY = sy;
+                } else {
+                    allIn = false;
+                }
+            }
+
+            if (!anyIn) return;
+            if (allIn && (maxX < -2 || minX > w + 2 || maxY < -2 || minY > h + 2)) return;
+
+            // Tiny distant boxes draw as a clean crisp dot/square instead of muddy sub-pixel edges
+            if (allIn && (maxX - minX) < 3.0 && (maxY - minY) < 3.0) {
+                int ix = Math.max(0, (int) Math.floor(minX));
+                int iy = Math.max(0, (int) Math.floor(minY));
+                if (ix < w && iy < h) {
+                    int iw = Math.max(2, Math.min(w, (int) Math.ceil(maxX)) - ix);
+                    int ih = Math.max(2, Math.min(h, (int) Math.ceil(maxY)) - iy);
+                    Gfx.rect(ctx, ix, iy, Math.min(iw, w - ix), Math.min(ih, h - iy), outCol);
+                }
+                return;
+            }
+
+            if (doFill && fillRectBudget > 0 && ((fillCol >>> 24) & 0xFF) >= 3) {
+                front[0] = dy0 > 0.0;
+                front[1] = dy1 < 0.0;
+                front[2] = dz0 > 0.0;
+                front[3] = dz1 < 0.0;
+                front[4] = dx0 > 0.0;
+                front[5] = dx1 < 0.0;
+                for (int f = 0; f < 6; f++) {
+                    if (front[f] && fillRectBudget > 0) {
+                        fillClippedFace(ctx, FACES[f], Theme.alpha(fillCol, FACE_SHADE[f]));
+                    }
+                }
+            }
+
+            if (((outCol >>> 24) & 0xFF) < 3) return;
+            if (bracketsOnly) {
+                double lx = Math.min(0.32, (b.x1 - b.x0) * 0.30);
+                double ly = Math.min(0.32, (b.y1 - b.y0) * 0.35);
+                double lz = Math.min(0.32, (b.z1 - b.z0) * 0.30);
+                for (int c = 0; c < 8; c++) {
+                    double bx = (c == 1 || c == 2 || c == 5 || c == 6) ? b.x1 : b.x0;
+                    double by = (c >= 4) ? b.y1 : b.y0;
+                    double bz = (c == 2 || c == 3 || c == 6 || c == 7) ? b.z1 : b.z0;
+                    double sx = (c == 1 || c == 2 || c == 5 || c == 6) ? -lx : lx;
+                    double sy = (c >= 4) ? -ly : ly;
+                    double sz = (c == 2 || c == 3 || c == 6 || c == 7) ? -lz : lz;
+                    drawLineWorld(ctx, bx, by, bz, bx + sx, by, bz, outCol, thick);
+                    drawLineWorld(ctx, bx, by, bz, bx, by + sy, bz, outCol, thick);
+                    drawLineWorld(ctx, bx, by, bz, bx, by, bz + sz, outCol, thick);
+                }
+            } else {
+                for (int[] e : EDGES) {
+                    int a = e[0], k = e[1];
+                    if (pz8[a] > NEAR && pz8[k] > NEAR) {
+                        drawClipped2D(ctx, sx8[a], sy8[a], sx8[k], sy8[k], outCol, thick);
+                    } else {
+                        drawEdgeCam(ctx, px8[a], py8[a], pz8[a], px8[k], py8[k], pz8[k], outCol, thick);
+                    }
+                }
+            }
+        }
+
+        /** Near-plane clipped scanline fill with vertical run-length merging to cut Gfx.rect calls 3x-10x. */
+        private void fillClippedFace(DrawContext ctx, int[] face, int color) {
+            int n = 0;
+            int prev = face[3];
+            double pxP = px8[prev], pyP = py8[prev], pzP = pz8[prev];
+            boolean prevIn = pzP >= NEAR;
+            for (int i = 0; i < 4; i++) {
+                int cur = face[i];
+                double pxC = px8[cur], pyC = py8[cur], pzC = pz8[cur];
+                boolean curIn = pzC >= NEAR;
+                if (curIn) {
+                    if (!prevIn) {
+                        double t = (NEAR - pzP) / (pzC - pzP);
+                        clipX[n] = pxP + (pxC - pxP) * t;
+                        clipY[n] = pyP + (pyC - pyP) * t;
+                        clipZ[n] = NEAR;
+                        n++;
+                    }
+                    clipX[n] = pxC; clipY[n] = pyC; clipZ[n] = pzC;
+                    n++;
+                } else if (prevIn) {
+                    double t = (NEAR - pzP) / (pzC - pzP);
+                    clipX[n] = pxP + (pxC - pxP) * t;
+                    clipY[n] = pyP + (pyC - pyP) * t;
+                    clipZ[n] = NEAR;
+                    n++;
+                }
+                prev = cur; pxP = pxC; pyP = pyC; pzP = pzC; prevIn = curIn;
+            }
+            if (n < 3) return;
+
+            double minX = Double.POSITIVE_INFINITY, maxX = Double.NEGATIVE_INFINITY;
+            double minY = Double.POSITIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY;
+            for (int i = 0; i < n; i++) {
+                double sx = (clipX[i] / clipZ[i] * invTanHalfAspect * 0.5 + 0.5) * w;
+                double sy = (0.5 - clipY[i] / clipZ[i] * invTanHalf * 0.5) * h;
+                if (!finite(sx) || !finite(sy)) return;
+                polyX[i] = sx; polyY[i] = sy;
+                if (sx < minX) minX = sx;
+                if (sx > maxX) maxX = sx;
+                if (sy < minY) minY = sy;
+                if (sy > maxY) maxY = sy;
+            }
+            if (maxX <= 0.0 || minX >= w || maxY <= 0.0 || minY >= h) return;
+
+            int yStart = Math.max(0, (int) Math.ceil(minY - 0.5));
+            int yEnd = Math.min(h - 1, (int) Math.floor(maxY - 0.5));
+            int runX = 0, runY = 0, runW = 0, runH = 0;
+
+            for (int y = yStart; y <= yEnd; y++) {
+                double yc = y + 0.5;
+                double xL = Double.POSITIVE_INFINITY, xR = Double.NEGATIVE_INFINITY;
+                int j = n - 1;
+                for (int i = 0; i < n; i++) {
+                    double yi = polyY[i], yj = polyY[j];
+                    if ((yi <= yc && yj > yc) || (yj <= yc && yi > yc)) {
+                        double xi = polyX[i] + (yc - yi) / (yj - yi) * (polyX[j] - polyX[i]);
+                        if (xi < xL) xL = xi;
+                        if (xi > xR) xR = xi;
+                    }
+                    j = i;
+                }
+                if (xR > xL) {
+                    int ix0 = Math.max(0, (int) Math.ceil(xL - 0.5));
+                    int ix1 = Math.min(w, (int) Math.ceil(xR - 0.5));
+                    int rw = ix1 - ix0;
+                    if (rw > 0) {
+                        if (runH > 0 && y == runY + runH && ix0 == runX && rw == runW) {
+                            runH++;
+                        } else {
+                            if (runH > 0) {
+                                Gfx.rect(ctx, runX, runY, runW, runH, color);
+                                fillRectBudget--;
+                            }
+                            runX = ix0; runY = y; runW = rw; runH = 1;
+                        }
+                    }
+                }
+            }
+            if (runH > 0) {
+                Gfx.rect(ctx, runX, runY, runW, runH, color);
+                fillRectBudget--;
+            }
+        }
+    }
+
+    private final Cam cam = new Cam();
+    private final double[] projTmp = new double[3];
+    private final BlockPos.Mutable posTmp = new BlockPos.Mutable();
+    private final BlockPos.Mutable nbTmp = new BlockPos.Mutable();
+
+    private final Map<Long, ChunkRecord> chunks = new HashMap<>();
+    private final List<int[]> spiralOffsets = new ArrayList<>();
+    private final List<BlockNode> newPushedTmp = new ArrayList<>();
+
+    private List<MergedBox> renderBoxes = new ArrayList<>();
+    private List<Contraption> contraptions = new ArrayList<>();
+
     private World lastWorld = null;
+    private int lastToggleMask = -1;
+    private int lastChunkRange = -1;
+    private int lastBlinkMode = -1;
+    private int scanCursor = 0;
+    private int scanStamp = 0;
+    private int tickCounter = 0;
+    private int scannedCount = 0;
+    private int loadedInRange = 0;
+    private boolean clustersDirty = true;
+
+    private boolean lastCamValid = false;
+    private double lastCamX, lastCamY, lastCamZ;
 
     public RedstoneTrackerModule() {
         super("Redstone Tracker",
-                "Highlights redstone blocks, crafters, crafting tables, and redstone circuits with white fills/tracers and red activation blinking.",
+                "Multi-chunk redstone scanner with per-type switches, merged 3D boxes, Freecam-safe fading, and live crimson pulse tracking.",
                 Category.BASE_FINDING, false);
     }
 
@@ -220,17 +715,41 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
     }
 
     private void resetState() {
-        chunkHits.clear();
-        scannedChunks.clear();
-        knownRedstoneBlocks.clear();
-        lastPowerState.clear();
-        activeUntilMs.clear();
-        cache = List.of();
-        groups = List.of();
+        chunks.clear();
+        renderBoxes.clear();
+        contraptions.clear();
         scanCursor = 0;
+        scanStamp = 0;
         tickCounter = 0;
-        cacheDirty = true;
+        scannedCount = 0;
+        loadedInRange = 0;
+        clustersDirty = true;
         lastWorld = null;
+        lastToggleMask = -1;
+        lastBlinkMode = -1;
+        lastCamValid = false;
+    }
+
+    private int currentToggleMask() {
+        int m = 0;
+        if (tRedstoneBlock.get()) m |= Cat.REDSTONE_BLOCK.bit;
+        if (tPistons.get()) m |= Cat.PISTONS.bit;
+        if (tLogic.get()) m |= Cat.LOGIC.bit;
+        if (tCrafters.get()) m |= Cat.CRAFTERS.bit;
+        if (tCraftingTables.get()) m |= Cat.CRAFTING_TABLES.bit;
+        if (tDispensers.get()) m |= Cat.DISPENSERS.bit;
+        if (tDust.get()) m |= Cat.DUST.bit;
+        if (tTorches.get()) m |= Cat.TORCHES.bit;
+        if (tTriggers.get()) m |= Cat.TRIGGERS.bit;
+        if (tHoppers.get()) m |= Cat.HOPPERS.bit;
+        if (tRailsSlime.get()) m |= Cat.RAILS_SLIME.bit;
+        return m;
+    }
+
+    private int currentBlinkModeId() {
+        if (blinkMode.is("Always Active")) return 2;
+        if (blinkMode.is("State Change")) return 1;
+        return 0; // Smart Live
     }
 
     @Override
@@ -239,426 +758,596 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
             resetState();
             return;
         }
-
         if (mc.world != lastWorld) {
             resetState();
             lastWorld = mc.world;
         }
 
-        int r = radius.intValue();
-        int cap = maxTargets.intValue();
-        boolean doCraft = trackCrafting.get();
-        boolean doDust = trackDust.get();
-        boolean alwaysActive = blinkMode.is("Always Active");
+        int mask = currentToggleMask();
+        int range = chunkRange.intValue();
+        int bMode = currentBlinkModeId();
         long holdMs = Math.round(activeHoldSec.get() * 1000.0);
         long now = System.currentTimeMillis();
 
-        if (doCraft != lastTrackCrafting || doDust != lastTrackDust) {
-            lastTrackCrafting = doCraft;
-            lastTrackDust = doDust;
-            chunkHits.clear();
-            scannedChunks.clear();
-            knownRedstoneBlocks.clear();
+        if (mask != lastToggleMask) {
+            lastToggleMask = mask;
+            chunks.clear();
+            renderBoxes.clear();
+            contraptions.clear();
             scanCursor = 0;
-            cacheDirty = true;
+            clustersDirty = true;
+        }
+        if (bMode != lastBlinkMode) {
+            lastBlinkMode = bMode;
+            for (ChunkRecord rec : chunks.values()) rec.dirtyMesh = true;
+            clustersDirty = true;
+        }
+        if (range != lastChunkRange) {
+            lastChunkRange = range;
+            rebuildSpiral(range);
+            scanCursor = 0;
+        }
+        if (mask == 0) {
+            renderBoxes.clear();
+            contraptions.clear();
+            return;
         }
 
-        int chunkRange = (r >> 4) + 1;
-        ChunkPos playerChunk = mc.player.getChunkPos();
-        if (chunkRange != lastChunkRange) {
-            lastChunkRange = chunkRange;
-            rebuildSpiral(chunkRange);
-            scanCursor = 0;
-        }
-
-        // Drop chunks that fell outside range
-        cacheDirty |= chunkHits.entrySet().removeIf(e -> {
-            int cx = ChunkPos.getPackedX(e.getKey());
-            int cz = ChunkPos.getPackedZ(e.getKey());
-            boolean drop = Math.abs(cx - playerChunk.x) > chunkRange || Math.abs(cz - playerChunk.z) > chunkRange;
-            if (drop) {
-                scannedChunks.remove(e.getKey());
-                for (Entry ent : e.getValue()) {
-                    knownRedstoneBlocks.remove(ent.key);
-                    lastPowerState.remove(ent.key);
-                    activeUntilMs.remove(ent.key);
-                }
-            }
-            return drop;
+        ChunkPos pc = mc.player.getChunkPos();
+        // Prune chunks outside range or unloaded
+        boolean changed = chunks.entrySet().removeIf(e -> {
+            ChunkRecord r = e.getValue();
+            return Math.abs(r.cx - pc.x) > range || Math.abs(r.cz - pc.z) > range
+                    || !mc.world.isChunkLoaded(r.cx, r.cz);
         });
 
-        // Fast live tick verification catches 1-tick pulses, piston moves, and breaks immediately
-        if (verifyLiveStates(mc.world, doCraft, doDust, alwaysActive, holdMs, now)) {
-            cacheDirty = true;
-        }
-
-        // Prune expired activation timers
-        activeUntilMs.entrySet().removeIf(e -> e.getValue() < now);
-
-        // Budgeted spiral ChunkSection scan (keeps FPS rock solid even at radius 96)
-        int minY = Math.max(mc.world.getBottomY(), mc.player.getBlockY() - r);
-        int maxY = Math.min(mc.world.getTopYInclusive(), mc.player.getBlockY() + r);
-        long deadline = System.nanoTime() + SCAN_BUDGET_NS;
-        int total = spiralOffsets.size();
-        int attempts = 0;
-
-        while (attempts < total && System.nanoTime() < deadline) {
-            int[] off = spiralOffsets.get(scanCursor);
-            scanCursor = (scanCursor + 1) % total;
-            attempts++;
-
-            int cx = playerChunk.x + off[0];
-            int cz = playerChunk.z + off[1];
+        // Fast BlockEntity discovery runs on every loaded chunk so crafters/comparators/etc. appear immediately
+        int loaded = 0;
+        int fullDone = 0;
+        for (int[] off : spiralOffsets) {
+            int cx = pc.x + off[0];
+            int cz = pc.z + off[1];
             if (!mc.world.isChunkLoaded(cx, cz)) continue;
+            loaded++;
+            long ck = ChunkPos.toLong(cx, cz);
+            ChunkRecord rec = chunks.get(ck);
+            if (rec == null) {
+                rec = new ChunkRecord(ck, cx, cz);
+                chunks.put(ck, rec);
+                if (discoverBlockEntities(mc.world.getChunk(cx, cz), rec, mask, bMode, holdMs, now)) {
+                    rec.dirtyMesh = true;
+                    changed = true;
+                }
+            }
+            if (rec.fullScanned) fullDone++;
+        }
+        loadedInRange = loaded;
+        scannedCount = fullDone;
 
-            WorldChunk chunk = mc.world.getChunk(cx, cz);
-            long cKey = ChunkPos.toLong(cx, cz);
-            boolean wasScanned = scannedChunks.contains(cKey);
-            List<Entry> found = scanChunk(chunk, mc.world.getBottomY(), minY, maxY, doCraft, doDust, wasScanned, alwaysActive, holdMs, now);
-            scannedChunks.add(cKey);
-
-            List<Entry> prev = chunkHits.put(cKey, found);
-            if (prev == null || prev.size() != found.size() || !sameCoords(prev, found)) {
-                cacheDirty = true;
+        // Tiered live verification: near chunks every 2 ticks, outer chunks every 6 ticks
+        tickCounter++;
+        boolean verifyNear = (tickCounter % 2 == 0);
+        boolean verifyFar = (tickCounter % 6 == 0);
+        if (verifyNear) {
+            for (ChunkRecord rec : chunks.values()) {
+                int cDist = Math.max(Math.abs(rec.cx - pc.x), Math.abs(rec.cz - pc.z));
+                if (cDist <= 2 || verifyFar) {
+                    if (verifyChunkNodes(mc.world, rec, mask, bMode, holdMs, now)) {
+                        rec.dirtyMesh = true;
+                        changed = true;
+                    }
+                }
             }
         }
 
-        int px = mc.player.getBlockX();
-        int py = mc.player.getBlockY();
-        int pz = mc.player.getBlockZ();
-        boolean moved = Math.abs(px - lastPX) + Math.abs(py - lastPY) + Math.abs(pz - lastPZ) >= 2;
-        tickCounter++;
+        // Budgeted spiral full-height ChunkSection scan
+        long deadline = System.nanoTime() + SCAN_BUDGET_NS;
+        int total = spiralOffsets.size();
+        int checked = 0;
+        while (checked < total && System.nanoTime() < deadline) {
+            int[] off = spiralOffsets.get(scanCursor);
+            scanCursor = (scanCursor + 1) % total;
+            checked++;
 
-        if (cacheDirty || moved || r != lastRadius || cap != lastMaxTargets || tickCounter >= 4) {
-            lastPX = px;
-            lastPY = py;
-            lastPZ = pz;
-            lastRadius = r;
-            lastMaxTargets = cap;
-            tickCounter = 0;
-            cacheDirty = false;
-            rebuildCacheAndGroups(mc.player.getX(), mc.player.getY(), mc.player.getZ(), r, cap, now);
+            int cx = pc.x + off[0];
+            int cz = pc.z + off[1];
+            if (!mc.world.isChunkLoaded(cx, cz)) continue;
+
+            long ck = ChunkPos.toLong(cx, cz);
+            ChunkRecord rec = chunks.get(ck);
+            if (rec == null) {
+                rec = new ChunkRecord(ck, cx, cz);
+                chunks.put(ck, rec);
+            }
+            int cDist = Math.max(Math.abs(off[0]), Math.abs(off[1]));
+            long interval = cDist <= 2 ? FULL_RESCAN_NEAR_MS : FULL_RESCAN_FAR_MS;
+            if (rec.fullScanned && (now - rec.lastFullScanMs) < interval) continue;
+
+            if (scanChunkFull(mc.world, mc.world.getChunk(cx, cz), rec, mask, bMode, holdMs, now)) {
+                rec.dirtyMesh = true;
+                changed = true;
+            }
+            rec.fullScanned = true;
+            rec.lastFullScanMs = now;
+        }
+
+        // Greedy-merge only dirty chunks (zero per-frame mesh work)
+        for (ChunkRecord rec : chunks.values()) {
+            if (rec.dirtyMesh) {
+                rebuildChunkMesh(rec);
+                rec.dirtyMesh = false;
+                changed = true;
+            }
+        }
+
+        if (changed || clustersDirty || tickCounter % 8 == 0) {
+            double rx = lastCamValid ? lastCamX : mc.player.getX();
+            double ry = lastCamValid ? lastCamY : mc.player.getY();
+            double rz = lastCamValid ? lastCamZ : mc.player.getZ();
+            rebuildRenderLists(rx, ry, rz, mc.player.getX(), mc.player.getY(), mc.player.getZ(), now);
+            clustersDirty = false;
         }
     }
 
-    private boolean verifyLiveStates(World world, boolean doCraft, boolean doDust,
-                                     boolean alwaysActive, long holdMs, long now) {
+    private boolean discoverBlockEntities(WorldChunk chunk, ChunkRecord rec, int mask, int bMode, long holdMs, long now) {
         boolean changed = false;
-        BlockPos.Mutable pos = new BlockPos.Mutable();
-        BlockPos.Mutable nbPos = new BlockPos.Mutable();
-        List<Entry> newlyPushed = null;
+        for (Map.Entry<BlockPos, BlockEntity> e : chunk.getBlockEntities().entrySet()) {
+            BlockPos bp = e.getKey();
+            BlockState st = e.getValue().getCachedState();
+            Block b = st.getBlock();
+            Cat cat = REGISTRY.get(b);
+            if (cat == null || (mask & cat.bit) == 0) continue;
 
-        for (Map.Entry<Long, List<Entry>> ce : chunkHits.entrySet()) {
-            long cKey = ce.getKey();
-            if (!world.isChunkLoaded(ChunkPos.getPackedX(cKey), ChunkPos.getPackedZ(cKey))) continue;
-            List<Entry> list = ce.getValue();
-            if (list.isEmpty()) continue;
-
-            for (int i = list.size() - 1; i >= 0; i--) {
-                Entry ent = list.get(i);
-                pos.set(ent.x, ent.y, ent.z);
-                BlockState state = world.getBlockState(pos);
-                Block b = state.getBlock();
-                Kind k = REGISTRY.get(b);
-
-                if (k == null || !isKindEnabled(k, doCraft, doDust)) {
-                    // If a redstone block vanished, check neighbors right away to catch piston pushes
-                    if (ent.kind == Kind.REDSTONE_BLOCK) {
-                        knownRedstoneBlocks.remove(ent.key);
-                        for (int d = 0; d < 6; d++) {
-                            int nx = ent.x + DX[d];
-                            int ny = ent.y + DY[d];
-                            int nz = ent.z + DZ[d];
-                            nbPos.set(nx, ny, nz);
-                            BlockState ns = world.getBlockState(nbPos);
-                            Block nb = ns.getBlock();
-                            Kind nk = REGISTRY.get(nb);
-                            if (nk == Kind.REDSTONE_BLOCK || nb == Blocks.MOVING_PISTON) {
-                                long nKey = BlockPos.asLong(nx, ny, nz);
-                                activeUntilMs.put(nKey, now + holdMs);
-                                if (nk == Kind.REDSTONE_BLOCK && knownRedstoneBlocks.add(nKey)) {
-                                    if (newlyPushed == null) newlyPushed = new ArrayList<>();
-                                    newlyPushed.add(new Entry(nx, ny, nz, nKey, nk, nb, 0, true));
-                                }
-                            }
-                        }
-                    }
-                    lastPowerState.remove(ent.key);
-                    activeUntilMs.remove(ent.key);
-                    list.remove(i);
-                    changed = true;
-                    continue;
-                }
-
-                // Update block instance if piston extended/changed type in-place
-                if (b != ent.block) {
-                    list.set(i, new Entry(ent.x, ent.y, ent.z, ent.key, k, b, ent.dist, ent.active));
-                    changed = true;
-                }
-
-                boolean powered = isBlockActive(b, state);
-                Boolean prev = lastPowerState.put(ent.key, powered);
-                boolean flipped = prev != null && prev != powered;
-
-                if (flipped || (powered && alwaysActive) || b == Blocks.MOVING_PISTON) {
-                    activeUntilMs.put(ent.key, now + holdMs);
-                    if (flipped) changed = true;
-                }
-
-                // Redstone blocks blink when adjacent machinery triggers, moves, or runs live
-                if (k == Kind.REDSTONE_BLOCK) {
-                    for (int d = 0; d < 6; d++) {
-                        int nx = ent.x + DX[d];
-                        int ny = ent.y + DY[d];
-                        int nz = ent.z + DZ[d];
-                        nbPos.set(nx, ny, nz);
-                        BlockState ns = world.getBlockState(nbPos);
-                        Block nb = ns.getBlock();
-                        if (nb == Blocks.MOVING_PISTON) {
-                            activeUntilMs.put(ent.key, now + holdMs);
-                            break;
-                        }
-                        Kind nk = REGISTRY.get(nb);
-                        if (nk == Kind.COMPONENT || nk == Kind.CRAFTER || nb == Blocks.REDSTONE_WIRE) {
-                            long nKey = BlockPos.asLong(nx, ny, nz);
-                            boolean nActive = isBlockActive(nb, ns);
-                            Boolean nPrev = lastPowerState.get(nKey);
-                            boolean nFlipped = nPrev != null && nPrev != nActive;
-                            if (nFlipped || (nActive && alwaysActive)) {
-                                activeUntilMs.put(ent.key, now + holdMs);
-                                break;
-                            }
-                        }
-                    }
-                }
+            long key = BlockPos.asLong(bp.getX(), bp.getY(), bp.getZ());
+            if (!rec.nodeMap.containsKey(key)) {
+                boolean pwr = isBlockPowered(b, st);
+                BlockNode n = new BlockNode(bp.getX(), bp.getY(), bp.getZ(), key, cat, isFlat(b), b, pwr);
+                n.liveActive = computeLiveActive(n, bMode, now);
+                rec.nodeMap.put(key, n);
+                rec.nodes.add(n);
+                changed = true;
             }
         }
-
-        if (newlyPushed != null) {
-            for (Entry np : newlyPushed) {
-                long cKey = ChunkPos.toLong(np.x >> 4, np.z >> 4);
-                List<Entry> list = chunkHits.computeIfAbsent(cKey, k -> new ArrayList<>());
-                boolean exists = false;
-                for (Entry existing : list) {
-                    if (existing.key == np.key) {
-                        exists = true;
-                        break;
-                    }
-                }
-                if (!exists) {
-                    list.add(np);
-                    changed = true;
-                }
-            }
-        }
-
         return changed;
     }
 
-    private List<Entry> scanChunk(WorldChunk chunk, int worldBottomY, int minY, int maxY,
-                                  boolean doCraft, boolean doDust, boolean wasScanned,
-                                  boolean alwaysActive, long holdMs, long now) {
-        List<Entry> found = new ArrayList<>();
-        ChunkSection[] sections = chunk.getSectionArray();
+    private boolean scanChunkFull(World world, WorldChunk chunk, ChunkRecord rec, int mask, int bMode, long holdMs, long now) {
+        boolean changed = false;
+        boolean wasScanned = rec.fullScanned;
+        int stamp = ++scanStamp;
+        int bottomY = world.getBottomY();
+        int topY = world.getTopYInclusive();
         int startX = chunk.getPos().getStartX();
         int startZ = chunk.getPos().getStartZ();
+        ChunkSection[] sections = chunk.getSectionArray();
 
         for (int si = 0; si < sections.length; si++) {
             ChunkSection sec = sections[si];
             if (sec == null || sec.isEmpty()) continue;
+            int baseY = bottomY + (si << 4);
+            if (baseY > topY) break;
 
-            int baseY = worldBottomY + (si << 4);
-            if (baseY + 15 < minY || baseY > maxY) continue;
-
-            int ly0 = Math.max(0, minY - baseY);
-            int ly1 = Math.min(15, maxY - baseY);
-
-            for (int ly = ly0; ly <= ly1; ly++) {
+            for (int ly = 0; ly < 16; ly++) {
                 int y = baseY + ly;
+                if (y > topY) break;
                 for (int lx = 0; lx < 16; lx++) {
                     for (int lz = 0; lz < 16; lz++) {
-                        BlockState state = sec.getBlockState(lx, ly, lz);
-                        if (state.isAir()) continue;
-                        Block b = state.getBlock();
-                        Kind kind = REGISTRY.get(b);
-                        if (kind == null || !isKindEnabled(kind, doCraft, doDust)) continue;
+                        BlockState st = sec.getBlockState(lx, ly, lz);
+                        if (st.isAir()) continue;
+                        Block b = st.getBlock();
+                        Cat cat = REGISTRY.get(b);
+                        if (cat == null || (mask & cat.bit) == 0) continue;
 
                         int wx = startX + lx;
                         int wz = startZ + lz;
                         long key = BlockPos.asLong(wx, y, wz);
+                        BlockNode existing = rec.nodeMap.get(key);
+                        boolean pwr = isBlockPowered(b, st);
 
-                        if (kind == Kind.REDSTONE_BLOCK) {
-                            boolean isNew = knownRedstoneBlocks.add(key);
-                            if (wasScanned && isNew) {
-                                activeUntilMs.put(key, now + holdMs);
+                        if (existing == null) {
+                            BlockNode n = new BlockNode(wx, y, wz, key, cat, isFlat(b), b, pwr);
+                            if (wasScanned && (cat == Cat.REDSTONE_BLOCK || b == Blocks.MOVING_PISTON)) {
+                                triggerPulse(n, holdMs, now);
                             }
+                            n.liveActive = computeLiveActive(n, bMode, now);
+                            n.stamp = stamp;
+                            rec.nodeMap.put(key, n);
+                            rec.nodes.add(n);
+                            changed = true;
                         } else {
-                            boolean powered = isBlockActive(b, state);
-                            Boolean prev = lastPowerState.put(key, powered);
-                            boolean flipped = prev != null && prev != powered;
-                            if (flipped || (powered && alwaysActive) || b == Blocks.MOVING_PISTON) {
-                                activeUntilMs.put(key, now + holdMs);
+                            existing.stamp = stamp;
+                            if (existing.block != b || existing.powered != pwr) {
+                                existing.block = b;
+                                existing.powered = pwr;
+                                triggerPulse(existing, holdMs, now);
+                                changed = true;
+                            }
+                            boolean la = computeLiveActive(existing, bMode, now);
+                            if (la != existing.liveActive) {
+                                existing.liveActive = la;
+                                changed = true;
                             }
                         }
-
-                        boolean act = activeUntilMs.getOrDefault(key, 0L) >= now;
-                        found.add(new Entry(wx, y, wz, key, kind, b, 0.0, act));
                     }
                 }
             }
         }
-        return found;
+
+        // Remove blocks no longer present in the chunk
+        for (int i = rec.nodes.size() - 1; i >= 0; i--) {
+            BlockNode n = rec.nodes.get(i);
+            if (n.stamp != stamp) {
+                rec.nodeMap.remove(n.key);
+                rec.nodes.remove(i);
+                changed = true;
+            }
+        }
+        return changed;
     }
 
-    private static boolean isKindEnabled(Kind kind, boolean doCraft, boolean doDust) {
-        if (kind == Kind.CRAFTING_TABLE || kind == Kind.CRAFTER) return doCraft;
-        if (kind == Kind.DUST_OR_UTIL) return doDust;
-        return true;
+    private boolean verifyChunkNodes(World world, ChunkRecord rec, int mask, int bMode, long holdMs, long now) {
+        if (rec.nodes.isEmpty()) return false;
+        boolean changed = false;
+        newPushedTmp.clear();
+
+        for (int i = rec.nodes.size() - 1; i >= 0; i--) {
+            BlockNode n = rec.nodes.get(i);
+            posTmp.set(n.x, n.y, n.z);
+            BlockState st = world.getBlockState(posTmp);
+            Block b = st.getBlock();
+            Cat cat = REGISTRY.get(b);
+
+            if (cat == null || (mask & cat.bit) == 0) {
+                // Detect piston-pushed redstone blocks instantly
+                if (n.cat == Cat.REDSTONE_BLOCK) {
+                    for (int d = 0; d < 6; d++) {
+                        int nx = n.x + DX6[d], ny = n.y + DY6[d], nz = n.z + DZ6[d];
+                        nbTmp.set(nx, ny, nz);
+                        BlockState ns = world.getBlockState(nbTmp);
+                        Block nb = ns.getBlock();
+                        if (nb == Blocks.REDSTONE_BLOCK || nb == Blocks.MOVING_PISTON) {
+                            long nk = BlockPos.asLong(nx, ny, nz);
+                            BlockNode dest = findNodeGlobal(nk);
+                            if (dest != null) {
+                                triggerPulse(dest, holdMs, now);
+                            } else {
+                                BlockNode nn = new BlockNode(nx, ny, nz, nk,
+                                        nb == Blocks.REDSTONE_BLOCK ? Cat.REDSTONE_BLOCK : Cat.PISTONS, false, nb, true);
+                                triggerPulse(nn, holdMs, now);
+                                nn.liveActive = true;
+                                newPushedTmp.add(nn);
+                            }
+                        }
+                    }
+                }
+                rec.nodeMap.remove(n.key);
+                rec.nodes.remove(i);
+                changed = true;
+                continue;
+            }
+
+            boolean pwr = isBlockPowered(b, st);
+            if (b != n.block || pwr != n.powered) {
+                n.block = b;
+                n.powered = pwr;
+                triggerPulse(n, holdMs, now);
+                changed = true;
+            } else if (b == Blocks.MOVING_PISTON) {
+                triggerPulse(n, holdMs, now);
+            }
+
+            // Redstone blocks pulse when adjacent machinery moves or just flipped
+            if (n.cat == Cat.REDSTONE_BLOCK) {
+                for (int d = 0; d < 6; d++) {
+                    int nx = n.x + DX6[d], ny = n.y + DY6[d], nz = n.z + DZ6[d];
+                    BlockNode nb = findNodeGlobal(BlockPos.asLong(nx, ny, nz));
+                    if (nb != null && nb.cat != Cat.CRAFTING_TABLES && nb.cat != Cat.REDSTONE_BLOCK) {
+                        if (nb.block == Blocks.MOVING_PISTON || (now - nb.lastFlipMs) < 350L) {
+                            n.activeUntilMs = Math.max(n.activeUntilMs, now + holdMs);
+                            if (n.lastFlipMs == 0L || (now - n.lastFlipMs) > 400L) {
+                                n.recentFlips = (now - n.lastFlipMs > 10_000L) ? 1 : Math.min(99, n.recentFlips + 1);
+                                n.lastFlipMs = now;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            boolean la = computeLiveActive(n, bMode, now);
+            if (la != n.liveActive) {
+                n.liveActive = la;
+                changed = true;
+            }
+        }
+
+        for (BlockNode nn : newPushedTmp) {
+            long ck = ChunkPos.toLong(nn.x >> 4, nn.z >> 4);
+            ChunkRecord dst = chunks.get(ck);
+            if (dst != null && !dst.nodeMap.containsKey(nn.key)) {
+                dst.nodeMap.put(nn.key, nn);
+                dst.nodes.add(nn);
+                dst.dirtyMesh = true;
+                changed = true;
+            }
+        }
+        return changed;
     }
 
-    private static boolean isBlockActive(Block b, BlockState state) {
+    private BlockNode findNodeGlobal(long blockKey) {
+        int bx = BlockPos.unpackLongX(blockKey);
+        int bz = BlockPos.unpackLongZ(blockKey);
+        ChunkRecord rec = chunks.get(ChunkPos.toLong(bx >> 4, bz >> 4));
+        return rec == null ? null : rec.nodeMap.get(blockKey);
+    }
+
+    private static void triggerPulse(BlockNode n, long holdMs, long now) {
+        n.activeUntilMs = now + holdMs;
+        n.recentFlips = (n.lastFlipMs == 0L || (now - n.lastFlipMs) > 10_000L) ? 1 : Math.min(99, n.recentFlips + 1);
+        n.lastFlipMs = now;
+    }
+
+    private static boolean computeLiveActive(BlockNode n, int bMode, long now) {
+        if (n.activeUntilMs >= now) return true;
+        if (bMode == 2) return n.powered; // Always Active
+        if (bMode == 1) return false;     // State Change only
+        // Smart Live: powered active machinery shows live immediately; static torches/dust/levers stay calm
+        return n.powered && (n.cat == Cat.PISTONS || n.cat == Cat.LOGIC || n.cat == Cat.CRAFTERS || n.cat == Cat.DISPENSERS);
+    }
+
+    private static boolean isBlockPowered(Block b, BlockState st) {
         if (b == Blocks.MOVING_PISTON) return true;
-        if (state.contains(Properties.EXTENDED) && state.get(Properties.EXTENDED)) return true;
-        if (state.contains(Properties.TRIGGERED) && state.get(Properties.TRIGGERED)) return true;
-        if (state.contains(Properties.POWERED) && state.get(Properties.POWERED)) return true;
-        if (state.contains(Properties.LIT) && state.get(Properties.LIT)) return true;
-        if (state.contains(Properties.POWER) && state.get(Properties.POWER) > 0) return true;
+        if (st.contains(Properties.EXTENDED) && st.get(Properties.EXTENDED)) return true;
+        if (st.contains(Properties.TRIGGERED) && st.get(Properties.TRIGGERED)) return true;
+        if (st.contains(Properties.POWERED) && st.get(Properties.POWERED)) return true;
+        if (st.contains(Properties.LIT) && st.get(Properties.LIT)) return true;
+        if (st.contains(Properties.POWER) && st.get(Properties.POWER) > 0) return true;
         return false;
     }
 
-    private void rebuildSpiral(int chunkRange) {
-        List<int[]> list = new ArrayList<>((chunkRange * 2 + 1) * (chunkRange * 2 + 1));
-        for (int dx = -chunkRange; dx <= chunkRange; dx++) {
-            for (int dz = -chunkRange; dz <= chunkRange; dz++) {
-                list.add(new int[]{dx, dz});
+    private static boolean isFlat(Block b) {
+        return b == Blocks.REDSTONE_WIRE || b == Blocks.POWERED_RAIL
+                || b == Blocks.DETECTOR_RAIL || b == Blocks.ACTIVATOR_RAIL;
+    }
+
+    /** Greedy 3D cuboid merge: collapses dense stacks (e.g. 84 crafting tables) into ~1-3 crisp boxes. */
+    private static void rebuildChunkMesh(ChunkRecord rec) {
+        rec.boxes.clear();
+        if (rec.nodes.isEmpty()) return;
+
+        Map<Integer, List<BlockNode>> buckets = new HashMap<>();
+        for (BlockNode n : rec.nodes) {
+            int bk = (n.cat.ordinal() << 2) | (n.flat ? 2 : 0) | (n.liveActive ? 1 : 0);
+            buckets.computeIfAbsent(bk, k -> new ArrayList<>()).add(n);
+        }
+
+        for (List<BlockNode> bucket : buckets.values()) {
+            if (bucket.size() == 1) {
+                BlockNode n = bucket.get(0);
+                rec.boxes.add(new MergedBox(n.x, n.y, n.z, n.x + 1, n.y + 1, n.z + 1, n.cat, n.flat, n.liveActive));
+                continue;
             }
-        }
-        list.sort(Comparator.comparingInt(a -> a[0] * a[0] + a[1] * a[1]));
-        spiralOffsets = list;
-    }
 
-    private static boolean sameCoords(List<Entry> a, List<Entry> b) {
-        for (int i = 0; i < a.size(); i++) {
-            Entry x = a.get(i), y = b.get(i);
-            if (x.key != y.key || x.block != y.block) return false;
-        }
-        return true;
-    }
+            bucket.sort(Comparator.comparingInt((BlockNode n) -> n.y)
+                    .thenComparingInt(n -> n.z)
+                    .thenComparingInt(n -> n.x));
 
-    private void rebuildCacheAndGroups(double px, double py, double pz, int r, int cap, long now) {
-        double rSq = (double) r * (double) r;
-        List<Entry> all = new ArrayList<>();
+            Set<Long> unvisited = new HashSet<>(bucket.size() * 2);
+            for (BlockNode n : bucket) unvisited.add(n.key);
 
-        for (List<Entry> list : chunkHits.values()) {
-            for (Entry e : list) {
-                double dx = (e.x + 0.5) - px;
-                double dy = (e.y + 0.5) - py;
-                double dz = (e.z + 0.5) - pz;
-                double dSq = dx * dx + dy * dy + dz * dz;
-                if (dSq <= rSq) {
-                    boolean act = activeUntilMs.getOrDefault(e.key, 0L) >= now;
-                    all.add(new Entry(e.x, e.y, e.z, e.key, e.kind, e.block, Math.sqrt(dSq), act));
+            for (BlockNode seed : bucket) {
+                if (!unvisited.contains(seed.key)) continue;
+                int x0 = seed.x, y0 = seed.y, z0 = seed.z;
+                int x1 = x0 + 1, y1 = y0 + 1, z1 = z0 + 1;
+
+                while (unvisited.contains(BlockPos.asLong(x1, y0, z0))) x1++;
+
+                expandZ:
+                while (true) {
+                    for (int x = x0; x < x1; x++) {
+                        if (!unvisited.contains(BlockPos.asLong(x, y0, z1))) break expandZ;
+                    }
+                    z1++;
                 }
+
+                if (!seed.flat) {
+                    expandY:
+                    while (true) {
+                        for (int z = z0; z < z1; z++) {
+                            for (int x = x0; x < x1; x++) {
+                                if (!unvisited.contains(BlockPos.asLong(x, y1, z))) break expandY;
+                            }
+                        }
+                        y1++;
+                    }
+                }
+
+                for (int y = y0; y < y1; y++) {
+                    for (int z = z0; z < z1; z++) {
+                        for (int x = x0; x < x1; x++) {
+                            unvisited.remove(BlockPos.asLong(x, y, z));
+                        }
+                    }
+                }
+                rec.boxes.add(new MergedBox(x0, y0, z0, x1, y1, z1, seed.cat, seed.flat, seed.liveActive));
+            }
+        }
+    }
+
+    private void rebuildSpiral(int range) {
+        spiralOffsets.clear();
+        for (int dx = -range; dx <= range; dx++) {
+            for (int dz = -range; dz <= range; dz++) {
+                spiralOffsets.add(new int[]{dx, dz});
+            }
+        }
+        spiralOffsets.sort(Comparator.comparingInt(a -> a[0] * a[0] + a[1] * a[1]));
+    }
+
+    private void rebuildRenderLists(double camX, double camY, double camZ,
+                                    double playerX, double playerY, double playerZ, long now) {
+        // Prioritize render boxes relative to the active camera (supports Freecam)
+        List<MergedBox> allBoxes = new ArrayList<>();
+        for (ChunkRecord rec : chunks.values()) {
+            for (MergedBox b : rec.boxes) {
+                b.distSq = aabbDistSq(camX, camY, camZ, b);
+                allBoxes.add(b);
+            }
+        }
+        allBoxes.sort(Comparator
+                .comparing((MergedBox b) -> b.active).reversed()
+                .thenComparing(Comparator.comparingInt((MergedBox b) -> b.cat.priority).reversed())
+                .thenComparingDouble(b -> b.distSq));
+
+        int boxCap = maxBoxes.intValue();
+        if (allBoxes.size() > boxCap) {
+            allBoxes = new ArrayList<>(allBoxes.subList(0, boxCap));
+        }
+        allBoxes.sort(Comparator
+                .comparing((MergedBox b) -> b.active)
+                .thenComparing(Comparator.comparingDouble((MergedBox b) -> b.distSq).reversed()));
+        renderBoxes = allBoxes;
+
+        List<BlockNode> redstoneNodes = new ArrayList<>();
+        List<BlockNode> tableNodes = new ArrayList<>();
+        for (ChunkRecord rec : chunks.values()) {
+            for (BlockNode n : rec.nodes) {
+                if (n.cat == Cat.CRAFTING_TABLES) tableNodes.add(n);
+                else redstoneNodes.add(n);
             }
         }
 
-        // Prioritize active blocks and key targets so Redstone Blocks & Crafters never get cut off by maxTargets
-        all.sort(Comparator
-                .comparing((Entry e) -> e.active).reversed()
-                .thenComparing(Comparator.comparingInt((Entry e) -> e.kind.priority).reversed())
-                .thenComparingDouble(Entry::dist));
+        List<Contraption> built = new ArrayList<>();
+        clusterBucket(redstoneNodes, false, 3, playerX, playerY, playerZ, now, built);
+        clusterBucket(tableNodes, true, 2, playerX, playerY, playerZ, now, built);
 
-        if (all.size() > cap) {
-            all = new ArrayList<>(all.subList(0, cap));
-        }
-        cache = all;
+        built.sort(Comparator
+                .comparing((Contraption c) -> !c.tableOnly).reversed()
+                .thenComparing((Contraption c) -> c.active).reversed()
+                .thenComparing((Contraption c) -> c.clock).reversed()
+                .thenComparing(Comparator.comparingInt((Contraption c) -> c.leadCat.priority).reversed())
+                .thenComparingDouble(c -> c.dist));
+        contraptions = built;
+    }
 
-        if (all.isEmpty()) {
-            groups = List.of();
-            return;
-        }
+    private static void clusterBucket(List<BlockNode> nodes, boolean tableOnly, int reach,
+                                      double px, double py, double pz, long now, List<Contraption> out) {
+        if (nodes.isEmpty()) return;
+        Map<Long, BlockNode> map = new HashMap<>(nodes.size() * 2);
+        for (BlockNode n : nodes) map.put(n.key, n);
 
-        // Cluster nearby blocks (within 2 blocks) so tracers, badges, and HUD rows stay ultra-clean
-        Map<Long, Entry> lookup = new HashMap<>(all.size() * 2);
-        for (Entry e : all) {
-            lookup.put(e.key, e);
-        }
+        Set<Long> visited = new HashSet<>(nodes.size() * 2);
+        Deque<BlockNode> q = new ArrayDeque<>();
 
-        Set<Long> visited = new HashSet<>(all.size() * 2);
-        Deque<Entry> queue = new ArrayDeque<>();
-        List<Group> built = new ArrayList<>();
-
-        for (Entry seed : all) {
+        for (BlockNode seed : nodes) {
             if (!visited.add(seed.key)) continue;
-
-            Group g = new Group();
-            queue.clear();
-            queue.add(seed);
+            Contraption c = new Contraption(tableOnly);
+            q.clear();
+            q.add(seed);
 
             double sx = 0, sy = 0, sz = 0;
-            Entry bestAnchor = seed;
+            BlockNode anchor = seed;
 
-            while (!queue.isEmpty()) {
-                Entry cur = queue.poll();
-                g.blocks.add(cur);
+            while (!q.isEmpty()) {
+                BlockNode cur = q.poll();
+                c.totalBlocks++;
                 sx += cur.x + 0.5;
                 sy += cur.y + 0.5;
                 sz += cur.z + 0.5;
-                if (cur.y < g.minY) g.minY = cur.y;
-                if (cur.y > g.maxY) g.maxY = cur.y;
+                if (cur.y < c.minY) c.minY = cur.y;
+                if (cur.y > c.maxY) c.maxY = cur.y;
 
-                if (cur.kind == Kind.REDSTONE_BLOCK) g.hasRedstoneBlock = true;
-                else if (cur.kind == Kind.CRAFTER) g.hasCrafter = true;
-                else if (cur.kind == Kind.CRAFTING_TABLE) g.hasCraftingTable = true;
-
-                if (cur.active) {
-                    g.active = true;
-                    g.activeCount++;
+                switch (cur.cat) {
+                    case REDSTONE_BLOCK -> c.rbCount++;
+                    case PISTONS -> {
+                        if (cur.block == Blocks.OBSERVER) c.observerCount++;
+                        else c.pistonCount++;
+                    }
+                    case CRAFTERS -> c.crafterCount++;
+                    case LOGIC -> c.logicCount++;
+                    case DISPENSERS -> c.dispenserCount++;
+                    case DUST -> c.dustCount++;
+                    case HOPPERS -> c.hopperCount++;
+                    case CRAFTING_TABLES -> c.tableCount++;
+                    default -> c.otherCount++;
                 }
 
-                if (cur.kind.priority > g.leadKind.priority) {
-                    g.leadKind = cur.kind;
+                if (cur.liveActive) {
+                    c.active = true;
+                    c.activeCount++;
                 }
-                if (cur.kind.priority > bestAnchor.kind.priority
-                        || (cur.kind.priority == bestAnchor.kind.priority && cur.active && !bestAnchor.active)) {
-                    bestAnchor = cur;
+                if (cur.lastFlipMs > c.lastFlipMs) c.lastFlipMs = cur.lastFlipMs;
+                if (cur.recentFlips >= 2 && (now - cur.lastFlipMs) < 8_000L) c.clock = true;
+                if (cur.cat.priority > c.leadCat.priority || c.totalBlocks == 1) c.leadCat = cur.cat;
+                if (cur.cat.priority > anchor.cat.priority
+                        || (cur.cat.priority == anchor.cat.priority && cur.liveActive && !anchor.liveActive)) {
+                    anchor = cur;
                 }
 
-                for (int dx = -2; dx <= 2; dx++) {
-                    for (int dy = -2; dy <= 2; dy++) {
-                        for (int dz = -2; dz <= 2; dz++) {
+                for (int dx = -reach; dx <= reach; dx++) {
+                    for (int dy = -reach; dy <= reach; dy++) {
+                        for (int dz = -reach; dz <= reach; dz++) {
                             if (dx == 0 && dy == 0 && dz == 0) continue;
                             long nk = BlockPos.asLong(cur.x + dx, cur.y + dy, cur.z + dz);
                             if (visited.contains(nk)) continue;
-                            Entry nb = lookup.get(nk);
+                            BlockNode nb = map.get(nk);
                             if (nb != null) {
                                 visited.add(nk);
-                                queue.add(nb);
+                                q.add(nb);
                             }
                         }
                     }
                 }
             }
 
-            int count = g.blocks.size();
-            g.cx = sx / count;
-            g.cy = sy / count;
-            g.cz = sz / count;
-            g.anchorX = bestAnchor.x;
-            g.anchorY = bestAnchor.y;
-            g.anchorZ = bestAnchor.z;
-            double dx = g.cx - px, dy = g.cy - py, dz = g.cz - pz;
-            g.dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-            built.add(g);
+            c.cx = sx / c.totalBlocks;
+            c.cy = sy / c.totalBlocks;
+            c.cz = sz / c.totalBlocks;
+            c.anchorX = anchor.x;
+            c.anchorY = anchor.y;
+            c.anchorZ = anchor.z;
+            double dx = c.cx - px, dy = c.cy - py, dz = c.cz - pz;
+            c.dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            c.title = classifyContraption(c);
+            c.breakdown = formatBreakdown(c);
+            out.add(c);
         }
+    }
 
-        // Active first -> Redstone Block / Crafting -> closest
-        built.sort(Comparator
-                .comparing((Group g) -> g.active).reversed()
-                .thenComparing(Comparator.comparingInt((Group g) -> g.leadKind.priority).reversed())
-                .thenComparingDouble(g -> g.dist));
+    private static String classifyContraption(Contraption c) {
+        if (c.tableOnly) return "Crafting Table";
+        if (c.crafterCount > 0) return "Auto-Crafter";
+        if (c.rbCount > 0 && (c.pistonCount > 0 || c.observerCount > 0)) return "Piston Rig";
+        if (c.rbCount > 0) return "Redstone Blk";
+        if (c.hopperCount >= 2 && c.logicCount > 0) return "Item Sorter";
+        if (c.pistonCount > 0 && c.observerCount > 0) return c.clock ? "Piston Clock" : "Observer Farm";
+        if (c.pistonCount > 0) return "Piston";
+        if (c.observerCount > 0) return "Observer";
+        if (c.logicCount > 0) return "Logic Circuit";
+        if (c.dispenserCount > 0) return "Dispenser";
+        if (c.dustCount > 0) return "Redstone Dust";
+        return c.leadCat.label;
+    }
 
-        groups = built;
+    private static String formatBreakdown(Contraption c) {
+        StringBuilder sb = new StringBuilder();
+        append(sb, "RB", c.rbCount);
+        append(sb, "CRT", c.crafterCount);
+        append(sb, "PST", c.pistonCount);
+        append(sb, "OBS", c.observerCount);
+        append(sb, "LOG", c.logicCount);
+        append(sb, "DSP", c.dispenserCount);
+        append(sb, "DST", c.dustCount);
+        append(sb, "HOP", c.hopperCount);
+        append(sb, "TBL", c.tableCount);
+        if (sb.length() == 0) return c.totalBlocks + " blk";
+        return sb.toString();
+    }
+
+    private static void append(StringBuilder sb, String tag, int count) {
+        if (count <= 0 || sb.length() >= 24) return;
+        if (sb.length() > 0) sb.append(" · ");
+        sb.append(tag).append('×').append(count);
     }
 
     @Override
@@ -666,123 +1355,153 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         if (!Gate.ok(mc) || mc.player == null) return;
 
         long now = System.currentTimeMillis();
-        boolean doBlink = blinkActive.get();
-        double pulse = doBlink ? (0.5 + 0.5 * Math.sin(now * 0.001 * blinkSpeed.get() * Math.PI * 2.0)) : 1.0;
+        double rawPulse = blinkActive.get()
+                ? (0.5 - 0.5 * Math.cos(now * 0.001 * blinkSpeed.get() * Math.PI * 2.0))
+                : 1.0;
+        float pulse = (float) (rawPulse * rawPulse * (3.0 - 2.0 * rawPulse));
 
         int baseIdle = 0xFF000000 | (idleColor.rgb() & 0xFFFFFF);
         int baseActive = 0xFF000000 | (activeColor.rgb() & 0xFFFFFF);
-        int blinkCol = Theme.lerp(baseIdle, baseActive, (float) pulse);
-
-        List<Entry> list = cache;
-        List<Group> currentGroups = groups;
+        int pulseCol = Theme.lerp(baseIdle, baseActive, 0.25f + 0.75f * pulse);
 
         if (showHud.get()) {
-            drawHud(ctx, mc, currentGroups, list.size(), blinkCol);
+            drawHud(ctx, mc, pulseCol, baseIdle);
         }
+        if (renderBoxes.isEmpty() || !cam.init(mc, tickDelta)) return;
 
-        if (list.isEmpty()) return;
+        // Track live camera position (Freecam-compatible) for tick-time prioritization
+        lastCamValid = true;
+        lastCamX = cam.cx;
+        lastCamY = cam.cy;
+        lastCamZ = cam.cz;
 
-        Overlay3D o = Overlay3D.begin(ctx, mc, tickDelta);
-        if (o == null) return;
-
-        boolean doFill = boxFill.get();
-        boolean doOutline = outline.get();
-        boolean doGlow = softGlow.get();
-        int thick = lineWidth.intValue();
+        boolean bracketsOnly = renderStyle.is("Brackets");
+        boolean wireOnly = renderStyle.is("Wireframe");
+        String fMode = fillMode.get();
+        boolean fillAll = !wireOnly && fMode.equals("Subtle");
+        boolean fillActOnly = !wireOnly && fMode.equals("Active Only");
+        boolean coded = colorMode.is("Type Coded");
         float baseFillA = fillOpacity.get().floatValue();
-        double maxD = radius.get() * 1.15;
+        float lineW = lineWidth.get().floatValue();
+        double maxD = chunkRange.get() * 16.0 + 16.0;
 
-        // Draw 3D block fills & outlines back-to-front (white idle, smooth blinking red on active)
-        if (doFill || doOutline) {
-            for (int i = list.size() - 1; i >= 0; i--) {
-                Entry e = list.get(i);
-                float distFade = Math.max(0.30f, 1.0f - (float) Math.min(1.0, e.dist / maxD) * 0.60f);
-                float closeFade = Math.min(1.0f, Math.max(0.45f, (float) ((e.dist - 0.5) / 1.5)));
+        double fadeEnd = nearFade.get();
+        double fadeStart = Math.max(0.25, fadeEnd * 0.35);
 
-                // Key targets (Redstone Blocks / Crafting Tables / Crafters) pop slightly stronger
-                float kindBoost = e.kind == Kind.REDSTONE_BLOCK ? 1.15f
-                        : (e.kind == Kind.DUST_OR_UTIL ? 0.68f : 0.95f);
+        // Draw merged 3D boxes with true camera-to-AABB proximity fade (prevents Freecam explosions)
+        for (MergedBox b : renderBoxes) {
+            double camDistSq = aabbDistSq(cam.cx, cam.cy, cam.cz, b);
+            double camDist = Math.sqrt(camDistSq);
+            if (camDist <= fadeStart) continue;
 
-                int col = e.active ? blinkCol : baseIdle;
-                float fillA = Math.min(0.68f, (e.active ? (baseFillA + 0.16f * (float) pulse) : baseFillA)
-                        * distFade * closeFade * kindBoost);
-                float outA = Math.min(1.0f, (e.active ? (0.82f + 0.18f * (float) pulse) : 0.92f)
-                        * distFade * (e.kind == Kind.DUST_OR_UTIL ? 0.72f : 1.0f));
-
-                int fillCol = Theme.alpha(col, fillA);
-                int outCol = Theme.alpha(col, outA);
-                boolean glowHere = doGlow && (e.active || e.kind == Kind.REDSTONE_BLOCK || e.kind == Kind.CRAFTER || e.kind == Kind.CRAFTING_TABLE);
-                o.blockEsp(e.x, e.y, e.z, doFill, doOutline, glowHere, 1.0f, fillCol, outCol, thick);
+            float proximityFade = 1.0f;
+            if (camDist < fadeEnd) {
+                float u = (float) ((camDist - fadeStart) / (fadeEnd - fadeStart));
+                proximityFade = u * u * (3.0f - 2.0f * u);
             }
+
+            float distFade = Math.max(0.28f, 1.0f - (float) Math.min(1.0, camDist / maxD) * 0.65f);
+            int boxCol = b.active ? pulseCol : (coded ? b.cat.codedColor : baseIdle);
+            boolean doFill = (fillAll || (fillActOnly && b.active)) && camDistSq <= MAX_FILL_DIST_SQ;
+
+            float kindAlpha = b.cat == Cat.REDSTONE_BLOCK ? 1.0f
+                    : (b.cat == Cat.CRAFTING_TABLES ? 0.55f : (b.flat ? 0.72f : 0.88f));
+            float fillA = b.active
+                    ? Math.min(0.42f, (baseFillA + 0.14f * pulse) * distFade * proximityFade)
+                    : (baseFillA * distFade * proximityFade * kindAlpha);
+            float outA = b.active
+                    ? Math.min(1.0f, (0.72f + 0.28f * pulse) * Math.max(0.45f, distFade) * proximityFade)
+                    : Math.min(0.92f, 0.86f * distFade * kindAlpha * proximityFade);
+
+            if (outA < 0.02f && fillA < 0.02f) continue;
+
+            int fillCol = Theme.alpha(boxCol, fillA);
+            int outCol = Theme.alpha(boxCol, outA);
+            float thick = b.active ? (lineW + 0.35f) : (b.cat == Cat.CRAFTING_TABLES ? Math.max(0.8f, lineW * 0.85f) : lineW);
+            cam.drawBox(ctx, b, doFill, bracketsOnly, fillCol, outCol, thick);
         }
 
-        // Clean tracers (white when idle, blinking red when active; prioritize active + redstone blocks)
-        if (showTracers.get() && !currentGroups.isEmpty()) {
+        // Clean Freecam-safe tracers (fade near camera, optionally hidden when target is behind view)
+        if (showTracers.get() && !contraptions.isEmpty()) {
             String origin = tracerOrigin.get();
-            int tCap = Math.min(currentGroups.size(), maxTracers.intValue());
-            for (int i = tCap - 1; i >= 0; i--) {
-                Group g = currentGroups.get(i);
-                int col = g.active ? blinkCol : baseIdle;
-                float alpha = g.active
-                        ? (0.58f + 0.34f * (float) pulse)
-                        : (g.hasRedstoneBlock ? 0.72f : 0.45f);
-                o.tracer(origin, g.anchorX + 0.5, g.anchorY + 0.5, g.anchorZ + 0.5,
-                        Theme.alpha(col, alpha), g.active ? Math.min(3, thick) : Math.max(1, thick - 1));
+            boolean hideBehind = hideBehindTracers.get();
+            boolean actOnly = activeTracersOnly.get();
+            int tCap = maxTracers.intValue();
+            int drawn = 0;
+
+            for (Contraption c : contraptions) {
+                if (drawn >= tCap) break;
+                if (c.tableOnly && drawn > 0) continue;
+                if (actOnly && !c.active) continue;
+
+                double ax = c.anchorX + 0.5;
+                double ay = c.anchorY + 0.5;
+                double az = c.anchorZ + 0.5;
+                double cd = Math.sqrt(distSq(cam.cx, cam.cy, cam.cz, ax, ay, az));
+                if (cd < 1.5) continue;
+                float tFade = cd < 4.0 ? (float) ((cd - 1.5) / 2.5) : 1.0f;
+
+                int col = c.active ? pulseCol : (coded ? c.leadCat.codedColor : baseIdle);
+                float alpha = (c.active ? (0.48f + 0.36f * pulse) : 0.36f) * tFade;
+                cam.drawTracer(ctx, origin, ax, ay, az, Theme.alpha(col, alpha),
+                        c.active ? 1.35f : 1.0f, hideBehind);
+                drawn++;
             }
         }
 
-        // De-overlapped pill labels with crosshair expansion
-        if (showLabels.get() && !currentGroups.isEmpty()) {
-            drawLabels(o, ctx, mc, currentGroups, baseIdle, blinkCol, pulse);
+        // De-overlapped pill badges with hover breakdown
+        if (showLabels.get() && !contraptions.isEmpty()) {
+            drawLabels(ctx, mc, baseIdle, pulseCol, coded, pulse, now);
         }
     }
 
-    private void drawLabels(Overlay3D o, DrawContext ctx, MinecraftClient mc, List<Group> currentGroups,
-                            int idleCol, int blinkCol, double pulse) {
+    private void drawLabels(DrawContext ctx, MinecraftClient mc, int baseIdle, int pulseCol,
+                            boolean coded, float pulse, long now) {
         int cap = maxLabels.intValue();
-        double centerX = o.w * 0.5;
-        double centerY = o.h * 0.5;
+        double centerX = cam.w * 0.5;
+        double centerY = cam.h * 0.5;
         double playerY = mc.player.getY();
         List<LabelNode> nodes = new ArrayList<>();
 
-        for (Group g : currentGroups) {
+        for (Contraption c : contraptions) {
             if (nodes.size() >= cap) break;
-            double[] p = o.project(g.cx, g.maxY + 1.35, g.cz);
-            if (p == null || p[2] <= NEAR_Z || Double.isNaN(p[0]) || Double.isNaN(p[1])) continue;
-            if (p[0] < -50 || p[0] > o.w + 50 || p[1] < -30 || p[1] > o.h + 30) continue;
+            if (!cam.projectTo(c.cx, c.maxY + 1.35, c.cz, projTmp)) continue;
+            if (projTmp[2] < 2.0) continue; // Don't plaster labels over the Freecam lens when inspecting up close
+            if (projTmp[0] < -48 || projTmp[0] > cam.w + 48 || projTmp[1] < -24 || projTmp[1] > cam.h + 24) continue;
 
-            boolean hovered = Math.hypot(p[0] - centerX, p[1] - centerY) <= 38.0;
-            int accent = g.active ? blinkCol : idleCol;
-            String distStr = Math.round(g.dist) + "m";
-            int count = g.blocks.size();
-            String label = labelName(g);
+            boolean hovered = Math.hypot(projTmp[0] - centerX, projTmp[1] - centerY) <= 38.0;
+            int accent = c.active ? pulseCol : (coded ? c.leadCat.codedColor : baseIdle);
+            String distStr = Math.round(c.dist) + "m";
 
             if (hovered) {
-                String l1 = label + (count > 1 ? " ×" + count : "");
-                String l2 = (g.active ? "ACTIVE (" + g.activeCount + ")" : "IDLE") + " · " + distStr;
-                int dy = (int) Math.round(g.cy - playerY);
+                String status = c.clock ? "CLOCK" : (c.active ? "ACTIVE (" + c.activeCount + ")" : "IDLE");
+                if (c.lastFlipMs > 0L && !c.active) {
+                    status += " · " + formatAge(now - c.lastFlipMs);
+                }
+                String l1 = c.title + (c.totalBlocks > 1 ? " ×" + c.totalBlocks : "") + "  " + distStr;
+                String l2 = status + " · " + c.breakdown;
+                int dy = (int) Math.round(c.cy - playerY);
                 String elev = dy > 1 ? ("▲ +" + dy + "m") : (dy < -1 ? ("▼ " + dy + "m") : "• level");
-                String l3 = "XYZ " + g.anchorX + " " + g.anchorY + " " + g.anchorZ + "  " + elev;
+                String l3 = "XYZ " + c.anchorX + " " + c.anchorY + " " + c.anchorZ + "  " + elev;
 
-                int w = Math.max(Gfx.width(l1), Math.max(Gfx.width(l2), Gfx.width(l3))) + 14;
+                int w = Math.max(Gfx.width(l1), Math.max(Gfx.width(l2), Gfx.width(l3))) + 15;
                 int h = 34;
-                int bx = clampInt((int) Math.round(p[0] - w * 0.5), 4, Math.max(4, o.w - w - 4));
-                int by = clampInt((int) Math.round(p[1] - h - 4), 4, Math.max(4, o.h - h - 4));
-                nodes.add(new LabelNode(accent, g.active, p[0], p[1], true, bx, by, w, h, l1, l2, l3));
+                int bx = clamp((int) Math.round(projTmp[0] - w * 0.5), 4, Math.max(4, cam.w - w - 4));
+                int by = clamp((int) Math.round(projTmp[1] - h - 4), 4, Math.max(4, cam.h - h - 4));
+                nodes.add(new LabelNode(accent, c.active, projTmp[0], projTmp[1], true, bx, by, w, h, l1, l2, l3));
             } else {
-                String status = g.active ? "● " : "";
-                String l1 = status + label + (count > 1 ? " ×" + count : "") + " · " + distStr;
-                int w = Gfx.width(l1) + 12;
+                String tag = c.clock ? "CLK " : "";
+                String l1 = tag + c.title + (c.totalBlocks > 1 ? " ×" + c.totalBlocks : "") + " · " + distStr;
+                int w = Gfx.width(l1) + 14;
                 int h = 13;
-                int bx = clampInt((int) Math.round(p[0] - w * 0.5), 4, Math.max(4, o.w - w - 4));
-                int by = clampInt((int) Math.round(p[1] - h * 0.5), 4, Math.max(4, o.h - h - 4));
-                nodes.add(new LabelNode(accent, g.active, p[0], p[1], false, bx, by, w, h, l1, "", ""));
+                int bx = clamp((int) Math.round(projTmp[0] - w * 0.5), 4, Math.max(4, cam.w - w - 4));
+                int by = clamp((int) Math.round(projTmp[1] - h * 0.5), 4, Math.max(4, cam.h - h - 4));
+                nodes.add(new LabelNode(accent, c.active, projTmp[0], projTmp[1], false, bx, by, w, h, l1, "", ""));
             }
         }
 
         if (nodes.isEmpty()) return;
 
-        // De-overlap vertical push pass
         for (int iter = 0; iter < 4; iter++) {
             for (int i = 0; i < nodes.size(); i++) {
                 LabelNode a = nodes.get(i);
@@ -793,11 +1512,11 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
                     if (ox > 0 && oy > 0) {
                         int push = (oy + 1) / 2;
                         if (b.y >= a.y) {
-                            b.y = clampInt(b.y + push, 4, Math.max(4, o.h - b.h - 4));
-                            a.y = clampInt(a.y - (oy - push), 4, Math.max(4, o.h - a.h - 4));
+                            b.y = clamp(b.y + push, 4, Math.max(4, cam.h - b.h - 4));
+                            a.y = clamp(a.y - (oy - push), 4, Math.max(4, cam.h - a.h - 4));
                         } else {
-                            a.y = clampInt(a.y + push, 4, Math.max(4, o.h - a.h - 4));
-                            b.y = clampInt(b.y - (oy - push), 4, Math.max(4, o.h - b.h - 4));
+                            a.y = clamp(a.y + push, 4, Math.max(4, cam.h - a.h - 4));
+                            b.y = clamp(b.y - (oy - push), 4, Math.max(4, cam.h - b.h - 4));
                         }
                     }
                 }
@@ -808,86 +1527,117 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
             LabelNode n = nodes.get(i);
             float cx = n.x + n.w * 0.5f;
             float cy = n.y + n.h * 0.5f;
-
-            if (Math.hypot(cx - n.anchorX, cy - n.anchorY) > (n.hovered ? 26 : 12)) {
-                Gfx.smoothLine(ctx, n.anchorX, n.anchorY, cx, cy, Theme.alpha(n.accent, 0.45f), 1.0f);
+            if (Math.hypot(cx - n.anchorX, cy - n.anchorY) > (n.hovered ? 26 : 14)) {
+                Gfx.smoothLine(ctx, n.anchorX, n.anchorY, cx, cy, Theme.alpha(n.accent, 0.35f), 0.9f);
                 Gfx.rect(ctx, (int) Math.round(n.anchorX) - 1, (int) Math.round(n.anchorY) - 1, 2, 2,
-                        Theme.alpha(n.accent, 0.90f));
+                        Theme.alpha(n.accent, 0.85f));
             }
 
-            float rimA = n.active ? (0.72f + 0.28f * (float) pulse) : (n.hovered ? 0.90f : 0.65f);
-            Gfx.roundRect(ctx, n.x, n.y, n.w, n.h, 4, Theme.alpha(Theme.BG_MAIN, n.hovered ? 0.95f : 0.88f));
+            float rimA = n.active ? (0.65f + 0.30f * pulse) : (n.hovered ? 0.82f : 0.48f);
+            Gfx.roundRect(ctx, n.x, n.y, n.w, n.h, 4, Theme.alpha(Theme.BG_MAIN, n.hovered ? 0.94f : 0.86f));
             Gfx.roundBorder(ctx, n.x, n.y, n.w, n.h, 4, Theme.alpha(n.accent, rimA));
-            Gfx.rect(ctx, n.x + 2, n.y + 3, 2, n.h - 6, n.accent);
+            Gfx.rect(ctx, n.x + 3, n.y + (n.hovered ? 5 : 4), 2, n.hovered ? 6 : 5, n.accent);
 
             if (n.hovered) {
-                Gfx.text(ctx, n.line1, n.x + 7, n.y + 3, Theme.WHITE);
-                Gfx.text(ctx, n.line2, n.x + 7, n.y + 13, n.active ? n.accent : Theme.SILVER);
-                Gfx.text(ctx, n.line3, n.x + 7, n.y + 23, Theme.MUTED);
+                Gfx.text(ctx, n.line1, n.x + 8, n.y + 3, Theme.WHITE);
+                Gfx.text(ctx, n.line2, n.x + 8, n.y + 13, n.active ? n.accent : Theme.SILVER);
+                Gfx.text(ctx, n.line3, n.x + 8, n.y + 23, Theme.MUTED);
             } else {
-                Gfx.text(ctx, n.line1, n.x + 7, n.y + 3, n.active ? n.accent : Theme.WHITE);
+                Gfx.text(ctx, n.line1, n.x + 8, n.y + 3, n.active ? Theme.WHITE : Theme.SILVER);
             }
         }
     }
 
-    private void drawHud(DrawContext ctx, MinecraftClient mc, List<Group> currentGroups, int totalBlocks, int blinkCol) {
+    private void drawHud(DrawContext ctx, MinecraftClient mc, int pulseCol, int baseIdle) {
         int x = hudX.intValue();
         int y = hudY.intValue();
-        int activeGroups = 0;
-        for (Group g : currentGroups) {
-            if (g.active) activeGroups++;
+        int activeCount = 0;
+        int clockCount = 0;
+        for (Contraption c : contraptions) {
+            if (c.active) activeCount++;
+            if (c.clock) clockCount++;
         }
 
-        int rows = Math.min(5, currentGroups.size());
+        int rows = Math.min(5, contraptions.size());
         String title = "REDSTONE";
-        String meta = activeGroups > 0 ? (activeGroups + " ACTIVE") : (totalBlocks + " BLK");
+        String meta;
+        int metaCol;
+        if (clockCount > 0) {
+            meta = clockCount + " CLOCK";
+            metaCol = pulseCol;
+        } else if (activeCount > 0) {
+            meta = activeCount + " ACTIVE";
+            metaCol = pulseCol;
+        } else if (scannedCount < loadedInRange) {
+            meta = scannedCount + "/" + loadedInRange + " CH";
+            metaCol = Theme.MUTED;
+        } else {
+            meta = loadedInRange + " CH";
+            metaCol = Theme.MUTED;
+        }
 
-        int minW = Gfx.width(title) + 18 + Gfx.width(meta);
+        int minW = Gfx.width(title) + 20 + Gfx.width(meta);
         String[] lefts = new String[rows];
         String[] rights = new String[rows];
         boolean[] acts = new boolean[rows];
 
         double px = mc.player.getX();
         double pz = mc.player.getZ();
-
         for (int i = 0; i < rows; i++) {
-            Group g = currentGroups.get(i);
-            lefts[i] = labelName(g) + (g.blocks.size() > 1 ? " ×" + g.blocks.size() : "");
-            rights[i] = (g.active ? "ON  " : "") + dirTo(g.cx - px, g.cz - pz) + " " + Math.round(g.dist) + "m";
-            acts[i] = g.active;
+            Contraption c = contraptions.get(i);
+            lefts[i] = c.title + (c.totalBlocks > 1 ? " ×" + c.totalBlocks : "");
+            String tag = c.clock ? "CLK " : (c.active ? "ON " : "");
+            rights[i] = tag + dirTo(c.cx - px, c.cz - pz) + " " + Math.round(c.dist) + "m";
+            acts[i] = c.active;
             minW = Math.max(minW, Gfx.width(lefts[i]) + 18 + Gfx.width(rights[i]));
         }
 
-        int w = Math.max(132, minW + 14);
+        int w = Math.max(138, minW + 14);
         int h = 21 + (rows == 0 ? 12 : rows * 11 + 3);
-        int cardAccent = activeGroups > 0 ? blinkCol : (0xFF000000 | (idleColor.rgb() & 0xFFFFFF));
-        float bgAlpha = 0.84f + 0.12f * Theme.blend();
+        int accent = activeCount > 0 ? pulseCol : (Theme.isCleen() ? Theme.ELECTRIC : baseIdle);
+        float bgAlpha = 0.85f + 0.10f * Theme.blend();
 
-        Gfx.bubbleCard(ctx, x, y, w, h, 8, Theme.cardBg(bgAlpha), cardAccent);
+        Gfx.bubbleCard(ctx, x, y, w, h, 8, Theme.cardBg(bgAlpha), accent);
         Gfx.text(ctx, title, x + 7, y + 5, Theme.WHITE);
-        Gfx.textRight(ctx, meta, x + w - 7, y + 5, activeGroups > 0 ? blinkCol : Theme.MUTED);
+        Gfx.textRight(ctx, meta, x + w - 7, y + 5, metaCol);
         Gfx.rect(ctx, x + 6, y + 16, w - 12, 1, Theme.alpha(Theme.BORDER, 0.35f));
 
         if (rows == 0) {
-            Gfx.text(ctx, "No redstone in " + radius.intValue() + "m", x + 7, y + 20, Theme.MUTED);
+            String empty = currentToggleMask() == 0
+                    ? "All switches OFF"
+                    : (scannedCount < loadedInRange
+                        ? "Scanning " + scannedCount + "/" + loadedInRange + " ch..."
+                        : "Clear · " + loadedInRange + " ch");
+            Gfx.text(ctx, empty, x + 7, y + 20, Theme.MUTED);
             return;
         }
 
         int ry = y + 20;
         for (int i = 0; i < rows; i++) {
-            int barCol = acts[i] ? blinkCol : (0xFF000000 | (idleColor.rgb() & 0xFFFFFF));
-            Gfx.rect(ctx, x + 6, ry + 1, 2, 8, barCol);
+            int pip = acts[i] ? pulseCol : Theme.alpha(baseIdle, 0.72f);
+            Gfx.rect(ctx, x + 6, ry + 1, 2, 7, pip);
             Gfx.text(ctx, lefts[i], x + 11, ry, Theme.WHITE);
-            Gfx.textRight(ctx, rights[i], x + w - 7, ry, acts[i] ? blinkCol : Theme.SILVER);
+            Gfx.textRight(ctx, rights[i], x + w - 7, ry, acts[i] ? pulseCol : Theme.SILVER);
             ry += 11;
         }
     }
 
-    private static String labelName(Group g) {
-        if (g.hasRedstoneBlock) return "Redstone Blk";
-        if (g.hasCrafter) return "Crafter";
-        if (g.hasCraftingTable) return "Crafting Table";
-        return g.leadKind.shortName;
+    private static double aabbDistSq(double px, double py, double pz, MergedBox b) {
+        double dx = px < b.x0 ? (b.x0 - px) : (px > b.x1 ? (px - b.x1) : 0.0);
+        double dy = py < b.y0 ? (b.y0 - py) : (py > b.y1 ? (py - b.y1) : 0.0);
+        double dz = pz < b.z0 ? (b.z0 - pz) : (pz > b.z1 ? (pz - b.z1) : 0.0);
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    private static double distSq(double ax, double ay, double az, double bx, double by, double bz) {
+        double dx = ax - bx, dy = ay - by, dz = az - bz;
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    private static String formatAge(long ms) {
+        if (ms < 1000L) return "now";
+        if (ms < 60_000L) return String.format(Locale.US, "%.1fs ago", ms / 1000.0);
+        return (ms / 60_000L) + "m ago";
     }
 
     private static String dirTo(double dx, double dz) {
@@ -903,7 +1653,11 @@ public final class RedstoneTrackerModule extends Module implements HudOverlay {
         return "SW";
     }
 
-    private static int clampInt(int v, int lo, int hi) {
+    private static boolean finite(double v) {
+        return !Double.isNaN(v) && !Double.isInfinite(v);
+    }
+
+    private static int clamp(int v, int lo, int hi) {
         return v < lo ? lo : (v > hi ? hi : v);
     }
 }
