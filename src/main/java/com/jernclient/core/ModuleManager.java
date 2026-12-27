@@ -28,6 +28,7 @@ public final class ModuleManager {
         register(new StorageFinderModule());
         register(new BlockFinderModule());
         register(new CaveAnalyzerModule());
+        register(new RedstoneTrackerModule());
         // Combat
         register(new KillAuraModule());
         register(new AutoTotemModule());
