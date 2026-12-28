@@ -9,7 +9,7 @@ import com.jernclient.setting.NumberSetting;
 import net.minecraft.client.MinecraftClient;
 
 /**
- * Player visual aura: body glow halo, expanding ground ring, orbital beads,
+ * Player visual aura: whole-character glow, expanding ground ring, orbital beads,
  * block trail, and glowing outlines on the player and held items.
  */
 public class AuraModule extends Module {
@@ -24,7 +24,7 @@ public class AuraModule extends Module {
     public static volatile float radius = 1.0f;
     public static volatile int accentRgb = 0xE040FB;
 
-    private final BoolSetting bodyHalo = add(new BoolSetting("Body Halo", true));
+    private final BoolSetting bodyHalo = add(new BoolSetting("Character Glow", true));
     private final BoolSetting groundRing = add(new BoolSetting("Ground Ring", true));
     private final BoolSetting spiralRibbons = add(new BoolSetting("Spiral Ribbons", true));
     private final BoolSetting blockTrail = add(new BoolSetting("Block Trail", true));
@@ -36,7 +36,7 @@ public class AuraModule extends Module {
 
     public AuraModule() {
         super("Aura",
-                "Glowing body halo, ground ring, orbital beads, block trail, and self/item outlines.",
+                "Whole-character glow, ground ring, orbital beads, block trail, and self/item outlines.",
                 Category.VISUALS, false);
     }
 
