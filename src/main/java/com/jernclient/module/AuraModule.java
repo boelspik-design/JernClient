@@ -9,8 +9,8 @@ import com.jernclient.setting.NumberSetting;
 import net.minecraft.client.MinecraftClient;
 
 /**
- * Player visual aura: body glow halo, expanding ground shockwave ring,
- * spiraling beaded ribbons, and glowing ground block trail.
+ * Player visual aura: body glow halo, expanding ground ring, orbital beads,
+ * block trail, and glowing outlines on the player and held items.
  */
 public class AuraModule extends Module {
     public static volatile boolean active = false;
@@ -18,6 +18,8 @@ public class AuraModule extends Module {
     public static volatile boolean groundRingEnabled = true;
     public static volatile boolean spiralRibbonsEnabled = true;
     public static volatile boolean blockTrailEnabled = true;
+    public static volatile boolean selfOutlineEnabled = true;
+    public static volatile boolean heldItemOutlineEnabled = true;
     public static volatile float intensity = 1.0f;
     public static volatile float radius = 1.0f;
     public static volatile int accentRgb = 0xE040FB;
@@ -26,13 +28,15 @@ public class AuraModule extends Module {
     private final BoolSetting groundRing = add(new BoolSetting("Ground Ring", true));
     private final BoolSetting spiralRibbons = add(new BoolSetting("Spiral Ribbons", true));
     private final BoolSetting blockTrail = add(new BoolSetting("Block Trail", true));
+    private final BoolSetting selfOutline = add(new BoolSetting("Self Outline", true));
+    private final BoolSetting heldItemOutline = add(new BoolSetting("Held Item Outline", true));
     private final NumberSetting power = add(new NumberSetting("Intensity", 1.0, 0.3, 1.6, 0.05));
     private final NumberSetting size = add(new NumberSetting("Radius", 1.0, 0.6, 1.8, 0.05));
     private final ColorSetting color = add(new ColorSetting("Aura Color", 0xFFE040FB));
 
     public AuraModule() {
         super("Aura",
-                "Glowing body halo, expanding ground ring, spiral ribbons, and block trail.",
+                "Glowing body halo, ground ring, orbital beads, block trail, and self/item outlines.",
                 Category.VISUALS, false);
     }
 
@@ -62,6 +66,8 @@ public class AuraModule extends Module {
         groundRingEnabled = groundRing.get();
         spiralRibbonsEnabled = spiralRibbons.get();
         blockTrailEnabled = blockTrail.get();
+        selfOutlineEnabled = selfOutline.get();
+        heldItemOutlineEnabled = heldItemOutline.get();
         intensity = power.get().floatValue();
         radius = size.get().floatValue();
         accentRgb = color.rgb() & 0xFFFFFF;
