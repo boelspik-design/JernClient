@@ -38,6 +38,8 @@ public final class PlayerBypassModule extends Module {
 
     // Stores flagged chunks and the detected surface Y height for the beam top
     public static final Map<ChunkPos, Integer> FLAGGED_CHUNKS = new ConcurrentHashMap<>();
+
+    private volatile boolean enabled = false;
     private int tickCounter = 0;
 
     public PlayerBypassModule() {
@@ -46,14 +48,25 @@ public final class PlayerBypassModule extends Module {
     }
 
     @Override
+    protected void onEnable() {
+        enabled = true;
+        tickCounter = 20; // scan right away on the next tick
+    }
+
+    @Override
     protected void onDisable() {
+        enabled = false;
         FLAGGED_CHUNKS.clear();
         tickCounter = 0;
     }
 
+    public boolean isActive() {
+        return enabled;
+    }
+
     /** Call once per client tick from your client tick handler. */
     public void onTick(MinecraftClient mc) {
-        if (!isEnabled() || mc == null || mc.world == null || mc.player == null) {
+        if (!enabled || mc == null || mc.world == null || mc.player == null) {
             return;
         }
 
