@@ -54,6 +54,7 @@ public final class ModuleManager {
         register(new ThemeModule());
         // Misc
         register(new FreecamModule());
+        register(new PlayerBypassModule());
         // Movement
         register(new ToggleSprintModule());
         register(new SneakModule());
