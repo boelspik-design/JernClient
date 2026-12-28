@@ -9,7 +9,9 @@
     "PlayerEntityRenderStateMixin",
     "PlayerEntityRendererMixin",
     "LivingEntityRendererMixin",
-    "WorldRendererMatrixMixin"
+    "WorldRendererMatrixMixin",
+    "HotbarMixin",
+    "FogRendererMixin"
   ],
   "injectors": {
     "defaultRequire": 1
