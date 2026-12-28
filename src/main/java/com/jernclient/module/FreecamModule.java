@@ -8,13 +8,12 @@ import com.jernclient.setting.NumberSetting;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.network.OtherClientPlayerEntity;
-import net.minecraft.client.option.Perspective;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import org.lwjgl.glfw.GLFW;
 
 /**
- * Freecam (default key U): Anubis-style detached camera with vertical speed,
+ * Freecam (default key U): detached camera with vertical speed,
  * scroll-wheel speed scaling, smooth gliding, keep-walking, and body toggle.
  */
 public final class FreecamModule extends Module implements HudOverlay {
@@ -32,7 +31,7 @@ public final class FreecamModule extends Module implements HudOverlay {
     private final NumberSetting verticalSpeed = add(new NumberSetting("Vertical", 1.0, 0.2, 5.0, 0.05));
     private final NumberSetting sprintMult = add(new NumberSetting("Sprint boost", 2.0, 1.0, 4.0, 0.25));
     private final BoolSetting smoothing = add(new BoolSetting("Smooth", true));
-    private final BoolSetting showOwnBody = add(new BoolSetting("Body", true));
+    private final BoolSetting showOwnBody = add(new BoolSetting("Body", false));
     private final BoolSetting bodyFollowsKeys = add(new BoolSetting("Keys Move Body", false));
     private final BoolSetting keepWalking = add(new BoolSetting("Keep Walking", true));
     private final BoolSetting scrollSpeed = add(new BoolSetting("Scroll Speed", true));
@@ -43,14 +42,12 @@ public final class FreecamModule extends Module implements HudOverlay {
     private float camYaw, camPitch;
     private float lastPlayerYaw, lastPlayerPitch;
     private boolean cullBefore;
-    private Perspective viewBefore;
-    private boolean viewPushed;
     private double velX, velY, velZ;
     private int walk;
     private float scrolled = 1.0f;
 
     public FreecamModule() {
-        super("Freecam", "Detached camera with Anubis-style controls.", Category.MISC, false);
+        super("Freecam", "Detached camera with first-person or detached controls.", Category.MISC, false);
         setDefaultKey(GLFW.GLFW_KEY_U);
     }
 
@@ -79,15 +76,6 @@ public final class FreecamModule extends Module implements HudOverlay {
         velX = velY = velZ = 0;
         scrolled = 1.0f;
 
-        viewPushed = false;
-        if (showOwnBody.get()) {
-            viewBefore = mc.options.getPerspective();
-            if (viewBefore.isFirstPerson()) {
-                mc.options.setPerspective(Perspective.THIRD_PERSON_BACK);
-                viewPushed = true;
-            }
-        }
-
         cullBefore = mc.chunkCullingEnabled;
         mc.chunkCullingEnabled = false;
 
@@ -102,11 +90,6 @@ public final class FreecamModule extends Module implements HudOverlay {
     protected void onDisable() {
         MinecraftClient mc = MinecraftClient.getInstance();
         if (active == this) active = null;
-
-        if (viewPushed && viewBefore != null) {
-            mc.options.setPerspective(viewBefore);
-            viewPushed = false;
-        }
 
         mc.chunkCullingEnabled = cullBefore;
 
@@ -179,7 +162,6 @@ public final class FreecamModule extends Module implements HudOverlay {
             return;
         }
 
-        // Apply wrapped mouse-look delta to the freecam entity without spinning
         float curYaw = mc.player.getYaw();
         float curPitch = mc.player.getPitch();
         float dYaw = MathHelper.wrapDegrees(curYaw - lastPlayerYaw);
@@ -263,6 +245,5 @@ public final class FreecamModule extends Module implements HudOverlay {
 
     @Override
     public void renderOverlay(DrawContext ctx, MinecraftClient mc, float tickDelta) {
-        // Rotation is now updated cleanly via wrapped deltas in preTick()
     }
 }
