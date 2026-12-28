@@ -47,6 +47,7 @@ public final class ModuleManager {
         register(new TargetEspModule());
         register(new ColorGradingModule());
         register(new AtmosphereModule());
+        register(new AuraModule());
         register(new JumpCirclesModule());
         register(new LowHealthModule());
         register(new StaffListModule());
