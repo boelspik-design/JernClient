@@ -2,6 +2,7 @@ package com.jernclient.mixin;
 
 import com.jernclient.gui.Gfx;
 import com.jernclient.module.AtmosphereModule;
+import com.jernclient.render.HotbarGlowRenderer;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.hud.InGameHud;
@@ -111,6 +112,11 @@ public abstract class HotbarMixin {
                 Gfx.roundRect(ctx, ix, iy, fillW, indH, 1, selRimTop);
             }
         }
+    }
+
+    @Inject(method = "renderHotbar", at = @At("TAIL"))
+    private void jernclient$renderExtraHotbarGlow(DrawContext ctx, RenderTickCounter tickCounter, CallbackInfo ci) {
+        HotbarGlowRenderer.render(ctx, 1.0f);
     }
 
     private static int withAlpha(int rgb, float alpha) {
