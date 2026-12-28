@@ -29,7 +29,7 @@ import java.util.Iterator;
 
 /**
  * Depth-tested 3D GLSL player aura renderer:
- * - Soft body halo around the player
+ * - Layered whole-character glow in third-person
  * - Steady glowing ground ring at the player's feet
  * - Slow-drifting orbital beads around the player
  * - Fading translucent ground block trail tiles
@@ -40,7 +40,7 @@ public final class AuraRenderer {
     private static final int ORB_COUNT = 14;
     private static final int BOX_LINE_QUADS = 12;
     private static final int MAX_OUTLINE_QUADS = BOX_LINE_QUADS * 3; // self + mainhand + offhand
-    private static final int MAX_QUADS = Math.max(1 + 1 + ORB_COUNT + MAX_TRAIL, MAX_OUTLINE_QUADS);
+    private static final int MAX_QUADS = Math.max(2 + 1 + ORB_COUNT + MAX_TRAIL, MAX_OUTLINE_QUADS);
     private static final int FLOATS_PER_VERT = 6; // x, y, z, u, v, alpha
     private static final int VERTS_PER_QUAD = 6;
 
@@ -69,7 +69,7 @@ public final class AuraRenderer {
 
             uniform vec3 uAccent;
             uniform float uRingRadius;
-            uniform int uMode; // 0 = orb/halo, 1 = ground ring, 2 = ground tile, 4 = outline segment
+            uniform int uMode; // 0 = orb/character glow, 1 = ground ring, 2 = ground tile, 4 = outline segment
 
             out vec4 fragColor;
 
@@ -80,8 +80,8 @@ public final class AuraRenderer {
                 float a;
 
                 if (uMode == 0) {
-                    float core = exp(-d * d * 10.5);
-                    float glow = exp(-d * d * 2.8) * 0.50;
+                    float core = exp(-d * d * 8.5);
+                    float glow = exp(-d * d * 2.1) * 0.62;
                     col = mix(uAccent, vec3(1.0, 0.96, 1.0), core * 0.85) * (core + glow);
                     a = (core + glow) * vAlpha;
                 } else if (uMode == 1) {
@@ -298,16 +298,19 @@ public final class AuraRenderer {
 
             boolean thirdPerson = !mc.options.getPerspective().isFirstPerson();
 
-            // 3. Soft body halo + slow-drifting orbital beads (third-person)
+            // 3. Whole-character glow + slow-drifting orbital beads (third-person)
             if (thirdPerson) {
                 float cx = (float) (pPos.x - camPos.x);
-                float cy = (float) (pPos.y + 0.92 - camPos.y);
+                float cy = (float) (pPos.y + player.getHeight() * 0.52 - camPos.y);
                 float cz = (float) (pPos.z - camPos.z);
 
                 VERTS.clear();
                 if (AuraModule.bodyHaloEnabled) {
-                    float breath = 1.0f + 0.03f * (float) Math.sin(time * 1.2);
-                    pushBillboard(cx, cy, cz, rx, ry, rz, ux, uy, uz, 1.05f * rad * breath, 0.28f * inten);
+                    float breath = 1.0f + 0.04f * (float) Math.sin(time * 1.4);
+                    // Broad soft glow across full character height
+                    pushBillboard(cx, cy, cz, rx, ry, rz, ux, uy, uz, 1.35f * rad * breath, 0.36f * inten);
+                    // Closer luminous glow across torso, shoulders, and head
+                    pushBillboard(cx, cy, cz, rx, ry, rz, ux, uy, uz, 0.85f * rad, 0.28f * inten);
                 }
 
                 if (AuraModule.spiralRibbonsEnabled) {
