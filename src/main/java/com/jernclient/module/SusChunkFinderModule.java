@@ -7,6 +7,8 @@ import com.jernclient.gui.Theme;
 import com.jernclient.render.Gate;
 import com.jernclient.render.HudOverlay;
 import com.jernclient.render.Overlay3D;
+import com.jernclient.render.SusChunkGlowRenderer;
+import com.jernclient.render.WorldProjection;
 import com.jernclient.setting.BoolSetting;
 import com.jernclient.setting.ColorSetting;
 import com.jernclient.setting.ModeSetting;
@@ -24,21 +26,22 @@ import net.minecraft.util.math.ChunkPos;
 import net.minecraft.world.World;
 import net.minecraft.world.chunk.ChunkSection;
 import net.minecraft.world.chunk.WorldChunk;
+import org.joml.Vector4f;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 /**
  * High-precision Sus Chunk Finder with spiral chunk-section scanning, natural structure filtering,
- * merged zone perimeters, true 3D near-plane clipping, de-overlapped pill badges, and HUD readout.
+ * merged glowing rounded chunk sheets via WorldProjection, de-overlapped pill badges, and HUD readout.
  */
 public class SusChunkFinderModule extends Module implements HudOverlay {
     private static final double NEAR_Z = 0.35;
@@ -51,14 +54,22 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
     private static final int COL_HIGH = 0xFFFF8C42; // Amber-orange
     private static final int COL_CRIT = 0xFFFF4D5A; // Crisp coral-crimson
 
+    private static final int[] SURFACE_SAMPLES = {
+            4, 4,   11, 4,   4, 11,   11, 11,   8, 8
+    };
+
     // Public API fields preserved for compatibility
     public final NumberSetting minScore = add(new NumberSetting("Min Score", 20, 5, 100, 1));
     public final NumberSetting maxRange = add(new NumberSetting("Range (chunks)", 8, 2, 16, 1));
 
-    private final ModeSetting style = add(new ModeSetting("Style", "Brackets", "Brackets", "Prism", "Minimal"));
-    private final ModeSetting anchor = add(new ModeSetting("Anchor", "Anomaly", "Anomaly", "Player Y"));
+    private final ModeSetting style = add(new ModeSetting("Style", "Glow Sheet", "Glow Sheet", "Brackets", "Prism", "Minimal"));
+    private final ModeSetting anchor = add(new ModeSetting("Anchor", "Surface", "Surface", "Anomaly", "Player Y"));
     private final ModeSetting colorMode = add(new ModeSetting("Color Mode", "Tiered", "Tiered", "Theme", "Custom"));
     private final ColorSetting color = add(new ColorSetting("Custom Color", 0xFFFFCC33));
+    private final BoolSetting glowTint = add(new BoolSetting("Tint Glow", false));
+    private final NumberSetting glowOpacity = add(new NumberSetting("Glow Opacity", 1.0, 0.25, 1.4, 0.05));
+    private final NumberSetting cornerRadius = add(new NumberSetting("Corner Radius", 2.6, 0.5, 5.0, 0.1));
+    private final NumberSetting glowWidth = add(new NumberSetting("Glow Width", 3.2, 1.0, 6.0, 0.1));
     private final BoolSetting mergeZones = add(new BoolSetting("Merge Zones", true));
     private final BoolSetting filterNatural = add(new BoolSetting("Filter Natural", true));
     private final BoolSetting softGlow = add(new BoolSetting("Soft Glow", false));
@@ -74,6 +85,10 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
     private final Map<ChunkPos, ChunkData> dataMap = new HashMap<>();
     private final Map<Long, Long> clusterSeenMs = new HashMap<>();
 
+    // Scratch buffers for WorldProjection path
+    private final Vector4f tmpClip = new Vector4f();
+    private final float[] segOut = new float[4];
+
     private List<Cluster> clusters = new ArrayList<>();
     private List<int[]> spiralOffsets = new ArrayList<>();
     private int lastSpiralRange = -1;
@@ -88,7 +103,7 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             ChunkPos pos,
             int score,
             int rawScore,
-            int minY, int maxY,
+            int minY, int maxY, int surfaceY,
             double cx, double cy, double cz,
             int shulkers, int storage, int hoppers,
             int stations, int redstone, int lighting,
@@ -98,7 +113,7 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             long updatedMs
     ) {
         ChunkData withMiss(int misses) {
-            return new ChunkData(pos, score, rawScore, minY, maxY, cx, cy, cz,
+            return new ChunkData(pos, score, rawScore, minY, maxY, surfaceY, cx, cy, cz,
                     shulkers, storage, hoppers, stations, redstone, lighting,
                     portals, beacons, enderChests, naturalTag, misses, updatedMs);
         }
@@ -112,6 +127,7 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         int rawTotal;
         int minY = Integer.MAX_VALUE;
         int maxY = Integer.MIN_VALUE;
+        int surfaceY = Integer.MIN_VALUE;
         double cx, cy, cz;
         int shulkers, storage, hoppers, stations, redstone, lighting, portals, beacons, enderChests;
         String topReason = "BUILD";
@@ -155,7 +171,7 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
 
     public SusChunkFinderModule() {
         super("Sus Chunk Finder",
-                "Detects likely hidden bases with smart filtering, merged zones, and clean 3D overlays.",
+                "Detects likely hidden bases with smart filtering, merged zones, and frosted glow overlays.",
                 Category.BASE_FINDING, false);
     }
 
@@ -245,7 +261,9 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
 
                 ChunkData prev = dataMap.get(cp);
                 if (result != null && result.score >= threshold) {
-                    if (prev == null || prev.score != result.score || prev.minY != result.minY || prev.maxY != result.maxY) {
+                    if (prev == null || prev.score != result.score
+                            || prev.minY != result.minY || prev.maxY != result.maxY
+                            || prev.surfaceY != result.surfaceY) {
                         changed = true;
                     }
                     dataMap.put(cp, result);
@@ -253,7 +271,6 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
                 } else if (prev != null && result != null
                         && result.score >= Math.max(5, threshold - HYSTERESIS_BAND)
                         && prev.missStreak < MAX_HYSTERESIS_MISSES) {
-                    // Brief hysteresis prevents borderline tags from flickering
                     dataMap.put(cp, prev.withMiss(prev.missStreak + 1));
                 } else if (prev != null) {
                     dataMap.remove(cp);
@@ -280,6 +297,46 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         spiralOffsets = list;
     }
 
+    private static boolean isIgnoredSurfaceBlock(Block b) {
+        return b == Blocks.OAK_LEAVES || b == Blocks.BIRCH_LEAVES || b == Blocks.SPRUCE_LEAVES
+                || b == Blocks.JUNGLE_LEAVES || b == Blocks.ACACIA_LEAVES || b == Blocks.DARK_OAK_LEAVES
+                || b == Blocks.MANGROVE_LEAVES || b == Blocks.CHERRY_LEAVES
+                || b == Blocks.AZALEA_LEAVES || b == Blocks.FLOWERING_AZALEA_LEAVES
+                || b == Blocks.SHORT_GRASS || b == Blocks.TALL_GRASS
+                || b == Blocks.FERN || b == Blocks.LARGE_FERN
+                || b == Blocks.DANDELION || b == Blocks.POPPY || b == Blocks.CORNFLOWER
+                || b == Blocks.VINE;
+    }
+
+    private static int sampleSurfaceY(ChunkSection[] sections, int bottomY, int fallbackY) {
+        int[] ys = new int[5];
+        int found = 0;
+        for (int s = 0; s < SURFACE_SAMPLES.length; s += 2) {
+            int lx = SURFACE_SAMPLES[s];
+            int lz = SURFACE_SAMPLES[s + 1];
+            int colY = Integer.MIN_VALUE;
+
+            for (int si = sections.length - 1; si >= 0 && colY == Integer.MIN_VALUE; si--) {
+                ChunkSection sec = sections[si];
+                if (sec == null || sec.isEmpty()) continue;
+                int baseY = bottomY + (si << 4);
+                if (baseY > 319) continue;
+                for (int ly = 15; ly >= 0; ly--) {
+                    BlockState st = sec.getBlockState(lx, ly, lz);
+                    if (st.isAir() || isIgnoredSurfaceBlock(st.getBlock())) continue;
+                    colY = baseY + ly + 1;
+                    break;
+                }
+            }
+            if (colY != Integer.MIN_VALUE) {
+                ys[found++] = colY;
+            }
+        }
+        if (found == 0) return fallbackY;
+        Arrays.sort(ys, 0, found);
+        return ys[found / 2];
+    }
+
     private ChunkData analyzeChunk(World world, WorldChunk chunk, long now) {
         ChunkPos cp = chunk.getPos();
         int startX = cp.getStartX();
@@ -291,48 +348,38 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         int beds = 0, valuables = 0, buildBlocks = 0;
         int redstoneCore = 0;
 
-        // Natural structure counters
         int cobwebs = 0, fences = 0, planks = 0, rails = 0;
         int trialMarkers = 0, ancientMarkers = 0, spawners = 0, mossy = 0, endPortalFrames = 0;
 
-        // Weighted elevation accumulator (only real activity blocks contribute to centroid)
         double wx = 0, wy = 0, wz = 0, weightSum = 0;
         int minY = Integer.MAX_VALUE;
         int maxY = Integer.MIN_VALUE;
 
-        // Pass 1: O(k) BlockEntity pass catches chests, barrels, hoppers, beacons, ALL 17 shulkers, spawners, etc.
+        // Pass 1: O(k) BlockEntity pass
         for (Map.Entry<BlockPos, BlockEntity> e : chunk.getBlockEntities().entrySet()) {
             BlockPos bp = e.getKey();
             Block b = e.getValue().getCachedState().getBlock();
             double bw = 0;
 
             if (b instanceof ShulkerBoxBlock) {
-                shulkers++;
-                bw = 10;
+                shulkers++; bw = 10;
             } else if (b == Blocks.BEACON) {
-                beacons++;
-                bw = 14;
+                beacons++; bw = 14;
             } else if (b == Blocks.ENDER_CHEST) {
-                enderChests++;
-                bw = 8;
+                enderChests++; bw = 8;
             } else if (b == Blocks.CHEST || b == Blocks.TRAPPED_CHEST || b == Blocks.BARREL) {
-                storage++;
-                bw = 3;
+                storage++; bw = 3;
             } else if (b == Blocks.HOPPER) {
-                hoppers++;
-                bw = 5;
+                hoppers++; bw = 5;
             } else if (b == Blocks.ENCHANTING_TABLE || b == Blocks.BREWING_STAND) {
-                stations++;
-                bw = 6;
-            } else if (b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE || b == Blocks.SMOKER || b == Blocks.LECTERN || b == Blocks.JUKEBOX || b == Blocks.BELL) {
-                stations++;
-                bw = 3;
+                stations++; bw = 6;
+            } else if (b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE || b == Blocks.SMOKER
+                    || b == Blocks.LECTERN || b == Blocks.JUKEBOX || b == Blocks.BELL) {
+                stations++; bw = 3;
             } else if (b == Blocks.CRAFTER || b == Blocks.DROPPER || b == Blocks.DISPENSER) {
-                redstoneCore++;
-                bw = 4;
+                redstoneCore++; bw = 4;
             } else if (b == Blocks.COMPARATOR) {
-                redstoneCore++;
-                bw = 4;
+                redstoneCore++; bw = 4;
             } else if (b == Blocks.SPAWNER) {
                 spawners++;
             } else if (b == Blocks.TRIAL_SPAWNER || b == Blocks.VAULT) {
@@ -340,8 +387,7 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             } else if (b == Blocks.SCULK_SHRIEKER || b == Blocks.SCULK_CATALYST) {
                 ancientMarkers += 2;
             } else if (b instanceof BedBlock) {
-                beds++;
-                bw = 4;
+                beds++; bw = 4;
             }
 
             if (bw > 0) {
@@ -355,7 +401,7 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             }
         }
 
-        // Pass 2: ChunkSection scan (skips empty air/void sections and natural stone fast)
+        // Pass 2: ChunkSection scan
         ChunkSection[] sections = chunk.getSectionArray();
         for (int si = 0; si < sections.length; si++) {
             ChunkSection sec = sections[si];
@@ -372,7 +418,6 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
                         if (state.isAir()) continue;
                         Block b = state.getBlock();
 
-                        // Fast reject of dominant natural terrain blocks
                         if (b == Blocks.STONE || b == Blocks.DEEPSLATE || b == Blocks.DIRT
                                 || b == Blocks.GRANITE || b == Blocks.DIORITE || b == Blocks.ANDESITE
                                 || b == Blocks.TUFF || b == Blocks.GRAVEL || b == Blocks.WATER
@@ -384,38 +429,30 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
 
                         double bw = 0;
                         if (b == Blocks.NETHER_PORTAL) {
-                            portals++;
-                            bw = 10;
+                            portals++; bw = 10;
                         } else if (b == Blocks.RESPAWN_ANCHOR || b == Blocks.CONDUIT) {
-                            valuables++;
-                            bw = 10;
+                            valuables++; bw = 10;
                         } else if (b == Blocks.NETHERITE_BLOCK || b == Blocks.DIAMOND_BLOCK || b == Blocks.EMERALD_BLOCK) {
-                            valuables++;
-                            bw = 9;
+                            valuables++; bw = 9;
                         } else if (b == Blocks.ANVIL || b == Blocks.CHIPPED_ANVIL || b == Blocks.DAMAGED_ANVIL) {
-                            stations++;
-                            bw = 6;
+                            stations++; bw = 6;
                         } else if (b == Blocks.CRAFTING_TABLE || b == Blocks.GRINDSTONE || b == Blocks.SMITHING_TABLE
                                 || b == Blocks.STONECUTTER || b == Blocks.LOOM || b == Blocks.CARTOGRAPHY_TABLE
                                 || b == Blocks.FLETCHING_TABLE || b == Blocks.COMPOSTER
                                 || b == Blocks.CAULDRON || b == Blocks.WATER_CAULDRON || b == Blocks.LAVA_CAULDRON) {
-                            stations++;
-                            bw = 3;
+                            stations++; bw = 3;
                         } else if (b == Blocks.OBSERVER || b == Blocks.REPEATER || b == Blocks.PISTON || b == Blocks.STICKY_PISTON) {
-                            redstoneCore++;
-                            bw = 4;
+                            redstoneCore++; bw = 4;
                         } else if (b == Blocks.REDSTONE_WIRE || b == Blocks.REDSTONE_BLOCK || b == Blocks.REDSTONE_TORCH
                                 || b == Blocks.REDSTONE_WALL_TORCH || b == Blocks.TARGET
                                 || b == Blocks.SLIME_BLOCK || b == Blocks.HONEY_BLOCK) {
-                            redstone++;
-                            bw = 1.5;
+                            redstone++; bw = 1.5;
                         } else if (b == Blocks.TORCH || b == Blocks.WALL_TORCH || b == Blocks.LANTERN || b == Blocks.SOUL_LANTERN) {
                             lighting++;
                             if (b == Blocks.SOUL_LANTERN) ancientMarkers++;
                             bw = 0.4;
                         } else if (b == Blocks.GLOWSTONE || b == Blocks.SEA_LANTERN || b == Blocks.SHROOMLIGHT || b == Blocks.END_ROD) {
-                            brightLights++;
-                            bw = 1.5;
+                            brightLights++; bw = 1.5;
                         } else if (b == Blocks.COBWEB) {
                             cobwebs++;
                         } else if (b == Blocks.OAK_FENCE || b == Blocks.DARK_OAK_FENCE) {
@@ -435,8 +472,7 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
                         } else if (underground && (b == Blocks.BOOKSHELF || b == Blocks.GLASS || b == Blocks.TINTED_GLASS
                                 || b == Blocks.LADDER || b == Blocks.SCAFFOLDING || b == Blocks.FARMLAND
                                 || b == Blocks.SUGAR_CANE || b == Blocks.CRYING_OBSIDIAN)) {
-                            buildBlocks++;
-                            bw = 1.2;
+                            buildBlocks++; bw = 1.2;
                         }
 
                         if (bw > 0) {
@@ -454,7 +490,6 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
 
         if (weightSum <= 0.0) return null;
 
-        // Detect natural structure signatures to crush false positives
         String naturalTag = "";
         boolean hasHighPlayerProof = shulkers > 0 || beacons > 0 || enderChests > 0 || hoppers >= 2 || portals > 0 || valuables > 0;
         if (trialMarkers >= 6) {
@@ -469,7 +504,6 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             naturalTag = "MINE";
         }
 
-        // Weighted category scoring with smart caps on noisy blocks
         int storagePts = Math.min(34, storage * 4) + Math.min(30, hoppers * 6);
         int rarePts = Math.min(60, shulkers * 20) + Math.min(35, beacons * 30)
                 + Math.min(28, enderChests * 12) + Math.min(28, portals * 18) + Math.min(32, valuables * 14);
@@ -478,7 +512,6 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         int lightPts = Math.min(8, lighting) + Math.min(10, brightLights * 2);
         int buildPts = Math.min(14, buildBlocks);
 
-        // Synergy bonus when multiple independent base categories appear together
         int activeCats = 0;
         if (storagePts > 0) activeCats++;
         if (rarePts > 0) activeCats++;
@@ -494,8 +527,6 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         };
 
         int rawScore = rarePts + storagePts + stationPts + redstonePts + lightPts + buildPts + synergy;
-
-        // Discount natural structures unless clear player-placed high-tier items are present
         int finalScore = rawScore;
         if (filterNatural.get() && !naturalTag.isEmpty() && !hasHighPlayerProof) {
             finalScore = Math.round(rawScore * switch (naturalTag) {
@@ -506,7 +537,6 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             });
         }
 
-        // Prevent lighting alone from ever flagging a chunk
         if (rarePts == 0 && storagePts == 0 && stationPts == 0 && redstonePts == 0 && buildPts < 4) {
             finalScore = Math.min(finalScore, 10);
         }
@@ -521,9 +551,10 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             minY = (int) Math.floor(cy) - 2;
             maxY = (int) Math.floor(cy) + 2;
         }
+        int surfaceY = sampleSurfaceY(sections, bottomY, maxY + 1);
 
         return new ChunkData(
-                cp, finalScore, rawScore, minY, maxY, cx, cy, cz,
+                cp, finalScore, rawScore, minY, maxY, surfaceY, cx, cy, cz,
                 shulkers, storage, hoppers, stations, redstone + redstoneCore,
                 lighting + brightLights, portals, beacons, enderChests,
                 naturalTag, 0, now
@@ -547,7 +578,6 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         for (ChunkData seed : dataMap.values()) {
             if (!visited.add(seed.pos)) continue;
 
-            // Stable cluster key based on smallest chunk coordinate inside the group
             List<ChunkData> members = new ArrayList<>();
             Deque<ChunkData> q = new ArrayDeque<>();
             q.add(seed);
@@ -578,9 +608,13 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             c.firstSeenMs = clusterSeenMs.computeIfAbsent(key, k -> now);
 
             double wx = 0, wy = 0, wz = 0, wSum = 0;
+            int[] surfVals = new int[members.size()];
+            int sIdx = 0;
+
             for (ChunkData m : members) {
                 c.chunks.add(m);
                 c.memberSet.add(m.pos);
+                surfVals[sIdx++] = m.surfaceY;
                 if (m.score > c.peakScore) c.peakScore = m.score;
                 c.rawTotal += m.rawScore;
                 if (m.minY < c.minY) c.minY = m.minY;
@@ -605,6 +639,8 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
                 wSum += w;
             }
 
+            Arrays.sort(surfVals);
+            c.surfaceY = surfVals[surfVals.length / 2];
             c.cx = wx / wSum;
             c.cy = wy / wSum;
             c.cz = wz / wSum;
@@ -646,8 +682,7 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
     }
 
     private static void appendCount(StringBuilder sb, String tag, int n) {
-        if (n <= 0) return;
-        if (sb.length() >= 22) return;
+        if (n <= 0 || sb.length() >= 22) return;
         if (sb.length() > 0) sb.append(" · ");
         sb.append(tag).append('×').append(n);
     }
@@ -667,14 +702,21 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             float t = Math.max(0f, Math.min(1f, (score - 15f) / 85f));
             return Theme.lerp(Theme.SILVER, Theme.ELECTRIC, t);
         }
-        // Tiered tactical palette
         if (score >= 85) return COL_CRIT;
         if (score >= 60) return COL_HIGH;
         if (score >= 35) return COL_SUS;
         return COL_LOW;
     }
 
-    // ---- 3D Rendering with true near-plane clipping + viewport clipping ----
+    private double resolvePlaneY(Cluster c, double playerY) {
+        if (anchor.is("Anomaly")) return c.maxY + 1.15;
+        if (anchor.is("Player Y")) return Math.floor(playerY) + 0.05;
+        // Surface mode: keep glowing sheet flush on terrain, falling back below Nether roofs
+        if (c.surfaceY >= 120 && playerY < 110.0) {
+            return Math.floor(playerY) + 0.05;
+        }
+        return c.surfaceY + 0.08;
+    }
 
     @Override
     public void renderOverlay(DrawContext ctx, MinecraftClient mc, float tickDelta) {
@@ -686,8 +728,13 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
 
         if (clusters.isEmpty()) return;
 
-        Overlay3D o = Overlay3D.begin(ctx, mc, tickDelta);
-        if (o == null) return;
+        boolean useMatrix = WorldProjection.isValid();
+        Overlay3D o = useMatrix ? null : Overlay3D.begin(ctx, mc, tickDelta);
+        if (!useMatrix && o == null) return;
+
+        int sw = useMatrix ? mc.getWindow().getScaledWidth() : o.w;
+        int sh = useMatrix ? mc.getWindow().getScaledHeight() : o.h;
+        if (sw <= 0 || sh <= 0) return;
 
         double px = mc.player.getX();
         double py = mc.player.getY();
@@ -697,9 +744,13 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         String drawStyle = style.get();
         boolean useAnomalyY = anchor.is("Anomaly");
         boolean glow = softGlow.get() && !Theme.isCleen();
+        boolean tintSheet = glowTint.get();
+        float gOpacity = glowOpacity.get().floatValue();
+        double cRad = cornerRadius.get();
+        double gWidth = glowWidth.get();
         double depth = fadeDepth.get();
 
-        // Draw 3D geometry first (farthest to nearest)
+        // Draw farthest-to-nearest so near sheets stay clean on top
         List<Cluster> sorted = new ArrayList<>(clusters);
         sorted.sort(Comparator.comparingDouble((Cluster c) -> distSq(px, py, pz, c.cx, c.cy, c.cz)).reversed());
 
@@ -712,32 +763,48 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             float alpha = ageFade * (0.28f + 0.72f * distFade);
             int accent = accentFor(c.peakScore);
 
-            double topY = useAnomalyY ? (c.maxY + 1.15) : Math.floor(py) + 0.05;
+            double topY = resolvePlaneY(c, py);
             double botY = useAnomalyY ? Math.max(c.minY - 0.15, topY - depth) : (topY - Math.min(depth, 18.0));
 
-            if (drawStyle.equals("Minimal")) {
-                drawMinimalMarker(o, ctx, c.cx, useAnomalyY ? c.cy : topY, c.cz, botY, accent, alpha, glow, c.peakScore >= 85, now);
+            if (drawStyle.equals("Glow Sheet") && useMatrix) {
+                int sheetRgb = tintSheet ? accent : 0xFFFFFFFF;
+                float intensity = Math.min(1.2f, alpha * gOpacity);
+                SusChunkGlowRenderer.drawCluster(ctx, sw, sh, c.memberSet, topY,
+                        sheetRgb, cRad, gWidth, 0.65, 2.3f, intensity);
+            } else if (drawStyle.equals("Minimal")) {
+                drawMinimalMarker(o, ctx, sw, sh, c.cx, useAnomalyY ? c.cy : topY, c.cz, botY, accent, alpha, glow, c.peakScore >= 85, now);
             } else if (drawStyle.equals("Prism")) {
-                drawClusterPerimeter(o, ctx, c, topY, botY, accent, alpha, glow, false);
+                drawClusterPerimeter(o, ctx, sw, sh, c, topY, botY, accent, alpha, glow, false);
             } else {
-                // Tactical Brackets (default)
-                drawClusterPerimeter(o, ctx, c, topY, botY, accent, alpha, glow, true);
+                drawClusterPerimeter(o, ctx, sw, sh, c, topY, botY, accent, alpha, glow, true);
             }
         }
 
-        // Optional clean 2D tracers (max 4 closest high-priority clusters, clipped cleanly)
         if (showTracers.get()) {
-            drawTracers(o, ctx, px, py, pz, useAnomalyY);
+            drawTracers(o, ctx, sw, sh, px, py, pz, useAnomalyY);
         }
 
-        // De-overlapped floating badges
         if (showLabels.get()) {
-            drawLabels(o, ctx, px, py, pz, useAnomalyY, now);
+            drawLabels(o, ctx, sw, sh, px, py, pz, useAnomalyY, now);
         }
     }
 
-    private void drawMinimalMarker(Overlay3D o, DrawContext ctx, double cx, double cy, double cz,
-                                   double botY, int accent, float alpha, boolean glow, boolean pulse, long now) {
+    private double[] projectPoint(Overlay3D o, int sw, int sh, double wx, double wy, double wz) {
+        if (o == null) {
+            WorldProjection.toClip(wx, wy, wz, tmpClip);
+            if (tmpClip.w < 0.05f || (tmpClip.z + tmpClip.w) < 0f) return null;
+            float invW = 1.0f / tmpClip.w;
+            double sx = (tmpClip.x * invW * 0.5 + 0.5) * sw;
+            double sy = (0.5 - tmpClip.y * invW * 0.5) * sh;
+            if (!finite(sx) || !finite(sy)) return null;
+            return new double[]{sx, sy, tmpClip.w};
+        }
+        return o.project(wx, wy, wz);
+    }
+
+    private void drawMinimalMarker(Overlay3D o, DrawContext ctx, int sw, int sh,
+                                   double cx, double cy, double cz, double botY,
+                                   int accent, float alpha, boolean glow, boolean pulse, long now) {
         double r = pulse ? (1.1 + 0.15 * Math.sin(now * 0.0045)) : 0.9;
         int col = Theme.alpha(accent, alpha * 0.9f);
         double[] dx = {r, 0, -r, 0};
@@ -746,15 +813,15 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         for (int i = 0; i < 4; i++) {
             int j = (i + 1) & 3;
             if (glow) {
-                drawLine3Clipped(o, ctx, cx + dx[i], cy, cz + dz[i], cx + dx[j], cy, cz + dz[j],
+                drawLine3Clipped(o, ctx, sw, sh, cx + dx[i], cy, cz + dz[i], cx + dx[j], cy, cz + dz[j],
                         Theme.alpha(accent, alpha * 0.18f), 3.0f);
             }
-            drawLine3Clipped(o, ctx, cx + dx[i], cy, cz + dz[i], cx + dx[j], cy, cz + dz[j], col, 1.8f);
+            drawLine3Clipped(o, ctx, sw, sh, cx + dx[i], cy, cz + dz[i], cx + dx[j], cy, cz + dz[j], col, 1.8f);
         }
-        drawFadingRail(o, ctx, cx, cy, botY, cz, accent, alpha * 0.55f);
+        drawFadingRail(o, ctx, sw, sh, cx, cy, botY, cz, accent, alpha * 0.55f);
     }
 
-    private void drawClusterPerimeter(Overlay3D o, DrawContext ctx, Cluster c,
+    private void drawClusterPerimeter(Overlay3D o, DrawContext ctx, int sw, int sh, Cluster c,
                                       double topY, double botY, int accent,
                                       float alpha, boolean glow, boolean bracketsOnly) {
         int topCol = Theme.alpha(accent, alpha * 0.92f);
@@ -776,66 +843,65 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             boolean w = !set.contains(new ChunkPos(cp.x - 1, cp.z));
             boolean e = !set.contains(new ChunkPos(cp.x + 1, cp.z));
 
-            // Draw only exposed outer edges (no internal overlapping grid lines)
             if (bracketsOnly) {
                 if (n) {
-                    if (w) drawEdge(o, ctx, x0, topY, z0, x0 + bLen, topY, z0, glow, glowCol, topCol, 2.0f);
-                    if (e) drawEdge(o, ctx, x1 - bLen, topY, z0, x1, topY, z0, glow, glowCol, topCol, 2.0f);
-                    drawLine3Clipped(o, ctx, x0, topY, z0, x1, topY, z0, topSub, 1.0f);
+                    if (w) drawEdge(o, ctx, sw, sh, x0, topY, z0, x0 + bLen, topY, z0, glow, glowCol, topCol, 2.0f);
+                    if (e) drawEdge(o, ctx, sw, sh, x1 - bLen, topY, z0, x1, topY, z0, glow, glowCol, topCol, 2.0f);
+                    drawLine3Clipped(o, ctx, sw, sh, x0, topY, z0, x1, topY, z0, topSub, 1.0f);
                 }
                 if (s) {
-                    if (w) drawEdge(o, ctx, x0, topY, z1, x0 + bLen, topY, z1, glow, glowCol, topCol, 2.0f);
-                    if (e) drawEdge(o, ctx, x1 - bLen, topY, z1, x1, topY, z1, glow, glowCol, topCol, 2.0f);
-                    drawLine3Clipped(o, ctx, x0, topY, z1, x1, topY, z1, topSub, 1.0f);
+                    if (w) drawEdge(o, ctx, sw, sh, x0, topY, z1, x0 + bLen, topY, z1, glow, glowCol, topCol, 2.0f);
+                    if (e) drawEdge(o, ctx, sw, sh, x1 - bLen, topY, z1, x1, topY, z1, glow, glowCol, topCol, 2.0f);
+                    drawLine3Clipped(o, ctx, sw, sh, x0, topY, z1, x1, topY, z1, topSub, 1.0f);
                 }
                 if (w) {
-                    if (n) drawEdge(o, ctx, x0, topY, z0, x0, topY, z0 + bLen, glow, glowCol, topCol, 2.0f);
-                    if (s) drawEdge(o, ctx, x0, topY, z1 - bLen, x0, topY, z1, glow, glowCol, topCol, 2.0f);
-                    drawLine3Clipped(o, ctx, x0, topY, z0, x0, topY, z1, topSub, 1.0f);
+                    if (n) drawEdge(o, ctx, sw, sh, x0, topY, z0, x0, topY, z0 + bLen, glow, glowCol, topCol, 2.0f);
+                    if (s) drawEdge(o, ctx, sw, sh, x0, topY, z1 - bLen, x0, topY, z1, glow, glowCol, topCol, 2.0f);
+                    drawLine3Clipped(o, ctx, sw, sh, x0, topY, z0, x0, topY, z1, topSub, 1.0f);
                 }
                 if (e) {
-                    if (n) drawEdge(o, ctx, x1, topY, z0, x1, topY, z0 + bLen, glow, glowCol, topCol, 2.0f);
-                    if (s) drawEdge(o, ctx, x1, topY, z1 - bLen, x1, topY, z1, glow, glowCol, topCol, 2.0f);
-                    drawLine3Clipped(o, ctx, x1, topY, z0, x1, topY, z1, topSub, 1.0f);
+                    if (n) drawEdge(o, ctx, sw, sh, x1, topY, z0, x1, topY, z0 + bLen, glow, glowCol, topCol, 2.0f);
+                    if (s) drawEdge(o, ctx, sw, sh, x1, topY, z1 - bLen, x1, topY, z1, glow, glowCol, topCol, 2.0f);
+                    drawLine3Clipped(o, ctx, sw, sh, x1, topY, z0, x1, topY, z1, topSub, 1.0f);
                 }
             } else {
                 if (n) {
-                    drawEdge(o, ctx, x0, topY, z0, x1, topY, z0, glow, glowCol, topCol, 1.8f);
-                    drawLine3Clipped(o, ctx, x0, botY, z0, x1, botY, z0, botCol, 1.0f);
+                    drawEdge(o, ctx, sw, sh, x0, topY, z0, x1, topY, z0, glow, glowCol, topCol, 1.8f);
+                    drawLine3Clipped(o, ctx, sw, sh, x0, botY, z0, x1, botY, z0, botCol, 1.0f);
                 }
                 if (s) {
-                    drawEdge(o, ctx, x0, topY, z1, x1, topY, z1, glow, glowCol, topCol, 1.8f);
-                    drawLine3Clipped(o, ctx, x0, botY, z1, x1, botY, z1, botCol, 1.0f);
+                    drawEdge(o, ctx, sw, sh, x0, topY, z1, x1, topY, z1, glow, glowCol, topCol, 1.8f);
+                    drawLine3Clipped(o, ctx, sw, sh, x0, botY, z1, x1, botY, z1, botCol, 1.0f);
                 }
                 if (w) {
-                    drawEdge(o, ctx, x0, topY, z0, x0, topY, z1, glow, glowCol, topCol, 1.8f);
-                    drawLine3Clipped(o, ctx, x0, botY, z0, x0, botY, z1, botCol, 1.0f);
+                    drawEdge(o, ctx, sw, sh, x0, topY, z0, x0, topY, z1, glow, glowCol, topCol, 1.8f);
+                    drawLine3Clipped(o, ctx, sw, sh, x0, botY, z0, x0, botY, z1, botCol, 1.0f);
                 }
                 if (e) {
-                    drawEdge(o, ctx, x1, topY, z0, x1, topY, z1, glow, glowCol, topCol, 1.8f);
-                    drawLine3Clipped(o, ctx, x1, botY, z0, x1, botY, z1, botCol, 1.0f);
+                    drawEdge(o, ctx, sw, sh, x1, topY, z0, x1, topY, z1, glow, glowCol, topCol, 1.8f);
+                    drawLine3Clipped(o, ctx, sw, sh, x1, botY, z0, x1, botY, z1, botCol, 1.0f);
                 }
             }
 
-            // Smooth fading vertical corner rails strictly at outer convex corners
-            if (n && w) drawFadingRail(o, ctx, x0, topY, botY, z0, accent, alpha * 0.72f);
-            if (n && e) drawFadingRail(o, ctx, x1, topY, botY, z0, accent, alpha * 0.72f);
-            if (s && w) drawFadingRail(o, ctx, x0, topY, botY, z1, accent, alpha * 0.72f);
-            if (s && e) drawFadingRail(o, ctx, x1, topY, botY, z1, accent, alpha * 0.72f);
+            if (n && w) drawFadingRail(o, ctx, sw, sh, x0, topY, botY, z0, accent, alpha * 0.72f);
+            if (n && e) drawFadingRail(o, ctx, sw, sh, x1, topY, botY, z0, accent, alpha * 0.72f);
+            if (s && w) drawFadingRail(o, ctx, sw, sh, x0, topY, botY, z1, accent, alpha * 0.72f);
+            if (s && e) drawFadingRail(o, ctx, sw, sh, x1, topY, botY, z1, accent, alpha * 0.72f);
         }
     }
 
-    private void drawEdge(Overlay3D o, DrawContext ctx,
+    private void drawEdge(Overlay3D o, DrawContext ctx, int sw, int sh,
                           double x0, double y0, double z0,
                           double x1, double y1, double z1,
                           boolean glow, int glowCol, int lineCol, float width) {
         if (glow) {
-            drawLine3Clipped(o, ctx, x0, y0, z0, x1, y1, z1, glowCol, width + 1.8f);
+            drawLine3Clipped(o, ctx, sw, sh, x0, y0, z0, x1, y1, z1, glowCol, width + 1.8f);
         }
-        drawLine3Clipped(o, ctx, x0, y0, z0, x1, y1, z1, lineCol, width);
+        drawLine3Clipped(o, ctx, sw, sh, x0, y0, z0, x1, y1, z1, lineCol, width);
     }
 
-    private void drawFadingRail(Overlay3D o, DrawContext ctx, double x, double topY, double botY, double z,
+    private void drawFadingRail(Overlay3D o, DrawContext ctx, int sw, int sh,
+                                double x, double topY, double botY, double z,
                                 int accent, float maxAlpha) {
         if (Math.abs(topY - botY) < 0.25) return;
         int steps = 7;
@@ -844,17 +910,23 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             float t = 1f - (i / (float) steps);
             float a = maxAlpha * t * t;
             if (a < 0.03f) continue;
-            drawLine3Clipped(o, ctx, x, topY + dy * i, z, x, topY + dy * (i + 1), z,
+            drawLine3Clipped(o, ctx, sw, sh, x, topY + dy * i, z, x, topY + dy * (i + 1), z,
                     Theme.alpha(accent, a), 1.4f);
         }
     }
 
-    /** Exact 3D near-plane clip + 2D Liang-Barsky screen clip prevents lines from ever exploding across the screen. */
-    private void drawLine3Clipped(Overlay3D o, DrawContext ctx,
+    private void drawLine3Clipped(Overlay3D o, DrawContext ctx, int sw, int sh,
                                   double x0, double y0, double z0,
                                   double x1, double y1, double z1,
                                   int color, float width) {
         if (((color >>> 24) & 0xFF) < 4) return;
+        if (o == null) {
+            if (!WorldProjection.clipSegment(x0, y0, z0, x1, y1, z1, sw, sh, segOut)) return;
+            if (Math.hypot(segOut[2] - segOut[0], segOut[3] - segOut[1]) < 0.75) return;
+            Gfx.smoothLine(ctx, segOut[0], segOut[1], segOut[2], segOut[3], color, width);
+            return;
+        }
+
         double[] p0 = o.project(x0, y0, z0);
         double[] p1 = o.project(x1, y1, z1);
         if (p0 == null || p1 == null) return;
@@ -884,7 +956,7 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         double t0 = 0.0, t1 = 1.0;
         double pad = 2.0;
         double[] p = {-dx, dx, -dy, dy};
-        double[] q = {ax + pad, (o.w + pad) - ax, ay + pad, (o.h + pad) - ay};
+        double[] q = {ax + pad, (sw + pad) - ax, ay + pad, (sh + pad) - ay};
         for (int i = 0; i < 4; i++) {
             if (Math.abs(p[i]) < 1e-9) {
                 if (q[i] < 0.0) return;
@@ -923,7 +995,6 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
                 return mp;
             }
         }
-        // Fallback binary search works even if Overlay3D clamps behind-camera depths to 0
         double lo = 0.0, hi = 1.0;
         double[] best = o.project(inX, inY, inZ);
         for (int i = 0; i < 7; i++) {
@@ -943,16 +1014,17 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         return (best != null && finite(best[0]) && finite(best[1]) && best[2] >= NEAR_Z * 0.85) ? best : null;
     }
 
-    private void drawTracers(Overlay3D o, DrawContext ctx, double px, double py, double pz, boolean useAnomalyY) {
-        double startX = o.w * 0.5;
-        double startY = o.h - 22.0;
+    private void drawTracers(Overlay3D o, DrawContext ctx, int sw, int sh,
+                             double px, double py, double pz, boolean useAnomalyY) {
+        double startX = sw * 0.5;
+        double startY = sh - 22.0;
         int drawn = 0;
         for (Cluster c : clusters) {
             if (drawn >= 4) break;
-            double ay = useAnomalyY ? c.cy : (Math.floor(py) + 0.5);
-            double[] p = o.project(c.cx, ay, c.cz);
+            double ay = useAnomalyY ? c.cy : resolvePlaneY(c, py);
+            double[] p = projectPoint(o, sw, sh, c.cx, ay, c.cz);
             if (p == null || !finite(p[0]) || !finite(p[1]) || !finite(p[2]) || p[2] < NEAR_Z) continue;
-            if (p[0] < -40 || p[0] > o.w + 40 || p[1] < -40 || p[1] > o.h + 40) continue;
+            if (p[0] < -40 || p[0] > sw + 40 || p[1] < -40 || p[1] > sh + 40) continue;
 
             int accent = accentFor(c.peakScore);
             Gfx.smoothLine(ctx, startX, startY, p[0], p[1], Theme.alpha(accent, 0.36f), 1.0f);
@@ -960,19 +1032,19 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         }
     }
 
-    private void drawLabels(Overlay3D o, DrawContext ctx, double px, double py, double pz,
-                            boolean useAnomalyY, long now) {
+    private void drawLabels(Overlay3D o, DrawContext ctx, int sw, int sh,
+                            double px, double py, double pz, boolean useAnomalyY, long now) {
         int cap = maxLabels.intValue();
-        double centerX = o.w * 0.5;
-        double centerY = o.h * 0.5;
+        double centerX = sw * 0.5;
+        double centerY = sh * 0.5;
         List<LabelNode> nodes = new ArrayList<>();
 
         for (Cluster c : clusters) {
             if (nodes.size() >= cap) break;
-            double ay = useAnomalyY ? (c.maxY + 2.1) : (Math.floor(py) + 1.35);
-            double[] p = o.project(c.cx, ay, c.cz);
+            double ay = useAnomalyY ? (c.maxY + 2.1) : (resolvePlaneY(c, py) + 1.25);
+            double[] p = projectPoint(o, sw, sh, c.cx, ay, c.cz);
             if (p == null || !finite(p[0]) || !finite(p[1]) || !finite(p[2]) || p[2] < NEAR_Z) continue;
-            if (p[0] < -60 || p[0] > o.w + 60 || p[1] < -60 || p[1] > o.h + 60) continue;
+            if (p[0] < -60 || p[0] > sw + 60 || p[1] < -60 || p[1] > sh + 60) continue;
 
             double dist = Math.sqrt(distSq(px, py, pz, c.cx, c.cy, c.cz));
             boolean hovered = Math.hypot(p[0] - centerX, p[1] - centerY) <= 38.0;
@@ -992,22 +1064,21 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
                 int w = Math.max(Gfx.width(l1) + 12 + Gfx.width(l1r),
                         Math.max(Gfx.width(l2), Gfx.width(l3))) + 14;
                 int h = 34;
-                int bx = clampInt((int) Math.round(p[0] - w * 0.5), 4, Math.max(4, o.w - w - 4));
-                int by = clampInt((int) Math.round(p[1] - h - 4), 4, Math.max(4, o.h - h - 4));
+                int bx = clampInt((int) Math.round(p[0] - w * 0.5), 4, Math.max(4, sw - w - 4));
+                int by = clampInt((int) Math.round(p[1] - h - 4), 4, Math.max(4, sh - h - 4));
                 nodes.add(new LabelNode(c, accent, dist, p[0], p[1], true, bx, by, w, h, l1, l1r, l2, l3));
             } else {
                 String l1 = tier + " " + c.peakScore + " · " + distStr;
                 int w = Gfx.width(l1) + 13;
                 int h = 13;
-                int bx = clampInt((int) Math.round(p[0] - w * 0.5), 4, Math.max(4, o.w - w - 4));
-                int by = clampInt((int) Math.round(p[1] - h * 0.5), 4, Math.max(4, o.h - h - 4));
+                int bx = clampInt((int) Math.round(p[0] - w * 0.5), 4, Math.max(4, sw - w - 4));
+                int by = clampInt((int) Math.round(p[1] - h * 0.5), 4, Math.max(4, sh - h - 4));
                 nodes.add(new LabelNode(c, accent, dist, p[0], p[1], false, bx, by, w, h, l1, "", "", ""));
             }
         }
 
         if (nodes.isEmpty()) return;
 
-        // Lightweight screen-space de-overlap pass prevents stacked/unreadable tags
         for (int iter = 0; iter < 4; iter++) {
             for (int i = 0; i < nodes.size(); i++) {
                 LabelNode a = nodes.get(i);
@@ -1018,25 +1089,23 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
                     if (ox > 0 && oy > 0) {
                         int push = (oy + 1) / 2;
                         if (b.y >= a.y) {
-                            b.y = clampInt(b.y + push, 4, Math.max(4, o.h - b.h - 4));
-                            a.y = clampInt(a.y - (oy - push), 4, Math.max(4, o.h - a.h - 4));
+                            b.y = clampInt(b.y + push, 4, Math.max(4, sh - b.h - 4));
+                            a.y = clampInt(a.y - (oy - push), 4, Math.max(4, sh - a.h - 4));
                         } else {
-                            a.y = clampInt(a.y + push, 4, Math.max(4, o.h - a.h - 4));
-                            b.y = clampInt(b.y - (oy - push), 4, Math.max(4, o.h - b.h - 4));
+                            a.y = clampInt(a.y + push, 4, Math.max(4, sh - a.h - 4));
+                            b.y = clampInt(b.y - (oy - push), 4, Math.max(4, sh - b.h - 4));
                         }
                     }
                 }
             }
         }
 
-        // Draw back-to-front so hovered and higher-score pills always win on top
         for (int i = nodes.size() - 1; i >= 0; i--) {
             LabelNode n = nodes.get(i);
             float ageFade = Math.min(1f, (now - n.cluster.firstSeenMs) / 240f);
             float cx = n.x + n.w * 0.5f;
             float cy = n.y + n.h * 0.5f;
 
-            // Subtle leader line if de-overlapping nudged the pill away from its chunk anchor
             if (Math.hypot(cx - n.anchorX, cy - n.anchorY) > (n.hovered ? 26 : 12)) {
                 Gfx.smoothLine(ctx, n.anchorX, n.anchorY, cx, cy, Theme.alpha(n.accent, 0.42f * ageFade), 1.0f);
                 Gfx.rect(ctx, (int) Math.round(n.anchorX) - 1, (int) Math.round(n.anchorY) - 1, 2, 2,
@@ -1068,7 +1137,10 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         int rows = Math.min(5, clusters.size());
 
         String title = "SUS CHUNKS";
-        String meta = clusters.size() + "z · " + susChunks.size() + "ch";
+        boolean matrixOk = WorldProjection.isValid();
+        String meta = matrixOk
+                ? (clusters.size() + "z · " + susChunks.size() + "ch")
+                : ("~FOV · " + clusters.size() + "z");
 
         int minW = Gfx.width(title) + 18 + Gfx.width(meta);
         String[] lefts = new String[rows];
@@ -1094,7 +1166,7 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         Gfx.bubbleCard(ctx, x, y, w, h, 8, Theme.cardBg(bgAlpha), Theme.ELECTRIC);
 
         Gfx.text(ctx, title, x + 7, y + 5, Theme.WHITE);
-        Gfx.textRight(ctx, meta, x + w - 7, y + 5, Theme.MUTED);
+        Gfx.textRight(ctx, meta, x + w - 7, y + 5, matrixOk ? Theme.MUTED : 0xFFFFB454);
         Gfx.rect(ctx, x + 6, y + 16, w - 12, 1, Theme.alpha(Theme.BORDER, 0.35f));
 
         if (rows == 0) {
@@ -1114,7 +1186,6 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
     private static String dirTo(double dx, double dz) {
         if (Math.hypot(dx, dz) < 1.0) return "•";
         double deg = Math.toDegrees(Math.atan2(dx, dz));
-        // Minecraft: +Z = South, -Z = North, +X = East, -X = West
         if (deg >= -22.5 && deg < 22.5) return "S";
         if (deg >= 22.5 && deg < 67.5) return "SE";
         if (deg >= 67.5 && deg < 112.5) return "E";
