@@ -41,7 +41,7 @@ import java.util.Set;
 
 /**
  * High-precision Sus Chunk Finder with spiral chunk-section scanning, natural structure filtering,
- * merged glowing rounded chunk sheets via WorldProjection, de-overlapped pill badges, and HUD readout.
+ * surface-locked merged glowing chunk sheets via WorldProjection, de-overlapped pills, and HUD readout.
  */
 public class SusChunkFinderModule extends Module implements HudOverlay {
     private static final double NEAR_Z = 0.35;
@@ -54,8 +54,12 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
     private static final int COL_HIGH = 0xFFFF8C42; // Amber-orange
     private static final int COL_CRIT = 0xFFFF4D5A; // Crisp coral-crimson
 
+    // 4x4 grid (16 columns) keeps surface height pinned to terrain/water even with tall pillars/overhangs
     private static final int[] SURFACE_SAMPLES = {
-            4, 4,   11, 4,   4, 11,   11, 11,   8, 8
+            2, 2,   6, 2,   10, 2,   14, 2,
+            2, 6,   6, 6,   10, 6,   14, 6,
+            2, 10,  6, 10,  10, 10,  14, 10,
+            2, 14,  6, 14,  10, 14,  14, 14
     };
 
     // Public API fields preserved for compatibility
@@ -308,22 +312,34 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
                 || b == Blocks.VINE;
     }
 
-    private static int sampleSurfaceY(ChunkSection[] sections, int bottomY, int fallbackY) {
-        int[] ys = new int[5];
+    private static int sampleSurfaceY(World world, ChunkSection[] sections, int bottomY, int fallbackY) {
+        boolean isNether = world.getRegistryKey() == World.NETHER;
+        int maxScanY = isNether ? 118 : world.getTopYInclusive();
+        int[] ys = new int[SURFACE_SAMPLES.length / 2];
         int found = 0;
+
         for (int s = 0; s < SURFACE_SAMPLES.length; s += 2) {
             int lx = SURFACE_SAMPLES[s];
             int lz = SURFACE_SAMPLES[s + 1];
             int colY = Integer.MIN_VALUE;
+            boolean passedAir = !isNether;
 
             for (int si = sections.length - 1; si >= 0 && colY == Integer.MIN_VALUE; si--) {
                 ChunkSection sec = sections[si];
-                if (sec == null || sec.isEmpty()) continue;
                 int baseY = bottomY + (si << 4);
-                if (baseY > 319) continue;
-                for (int ly = 15; ly >= 0; ly--) {
+                if (baseY > maxScanY) continue;
+                if (sec == null || sec.isEmpty()) {
+                    passedAir = true;
+                    continue;
+                }
+                int lyStart = Math.min(15, maxScanY - baseY);
+                for (int ly = lyStart; ly >= 0; ly--) {
                     BlockState st = sec.getBlockState(lx, ly, lz);
-                    if (st.isAir() || isIgnoredSurfaceBlock(st.getBlock())) continue;
+                    if (st.isAir()) {
+                        passedAir = true;
+                        continue;
+                    }
+                    if (!passedAir || isIgnoredSurfaceBlock(st.getBlock())) continue;
                     colY = baseY + ly + 1;
                     break;
                 }
@@ -334,7 +350,8 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
         }
         if (found == 0) return fallbackY;
         Arrays.sort(ys, 0, found);
-        return ys[found / 2];
+        // Lower-third pick stays glued to ground/water even when a pillar or platform overhangs the chunk
+        return ys[Math.min(found - 1, found / 3)];
     }
 
     private ChunkData analyzeChunk(World world, WorldChunk chunk, long now) {
@@ -551,7 +568,7 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             minY = (int) Math.floor(cy) - 2;
             maxY = (int) Math.floor(cy) + 2;
         }
-        int surfaceY = sampleSurfaceY(sections, bottomY, maxY + 1);
+        int surfaceY = sampleSurfaceY(world, sections, bottomY, maxY + 1);
 
         return new ChunkData(
                 cp, finalScore, rawScore, minY, maxY, surfaceY, cx, cy, cz,
@@ -640,7 +657,7 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
             }
 
             Arrays.sort(surfVals);
-            c.surfaceY = surfVals[surfVals.length / 2];
+            c.surfaceY = surfVals[Math.min(surfVals.length - 1, surfVals.length / 3)];
             c.cx = wx / wSum;
             c.cy = wy / wSum;
             c.cz = wz / wSum;
@@ -711,10 +728,7 @@ public class SusChunkFinderModule extends Module implements HudOverlay {
     private double resolvePlaneY(Cluster c, double playerY) {
         if (anchor.is("Anomaly")) return c.maxY + 1.15;
         if (anchor.is("Player Y")) return Math.floor(playerY) + 0.05;
-        // Surface mode: keep glowing sheet flush on terrain, falling back below Nether roofs
-        if (c.surfaceY >= 120 && playerY < 110.0) {
-            return Math.floor(playerY) + 0.05;
-        }
+        // Surface mode: stay permanently locked to terrain/water Y (never chase playerY)
         return c.surfaceY + 0.08;
     }
 
