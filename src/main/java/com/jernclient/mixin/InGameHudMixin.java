@@ -13,7 +13,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class InGameHudMixin {
     @Inject(method = "render", at = @At("TAIL"))
     private void jernclient$renderHotbarGlow(DrawContext context, RenderTickCounter tickCounter, CallbackInfo ci) {
-        float tickDelta = tickCounter != null ? tickCounter.getTickDelta(false) : 1.0f;
-        HotbarGlowRenderer.render(context, tickDelta);
+        HotbarGlowRenderer.render(context, 1.0f);
     }
 }
