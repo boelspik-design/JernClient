@@ -1,5 +1,6 @@
 package com.jernclient.mixin;
 
+import com.jernclient.render.AtmosphereRenderer;
 import com.jernclient.render.WorldProjection;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import net.minecraft.client.render.Camera;
@@ -30,5 +31,22 @@ public abstract class WorldRendererMatrixMixin {
             CallbackInfo ci
     ) {
         WorldProjection.capture(camera, positionMatrix, projectionMatrix, basicProjectionMatrix);
+    }
+
+    @Inject(method = "render", at = @At("TAIL"))
+    private void jernclient$renderAtmosphere(
+            ObjectAllocator allocator,
+            RenderTickCounter tickCounter,
+            boolean renderBlockOutline,
+            Camera camera,
+            Matrix4f positionMatrix,
+            Matrix4f basicProjectionMatrix,
+            Matrix4f projectionMatrix,
+            GpuBufferSlice fogBuffer,
+            Vector4f fogColor,
+            boolean renderSky,
+            CallbackInfo ci
+    ) {
+        AtmosphereRenderer.renderWorld3D(camera, positionMatrix, projectionMatrix);
     }
 }
