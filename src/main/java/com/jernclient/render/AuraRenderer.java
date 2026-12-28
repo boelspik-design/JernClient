@@ -33,7 +33,7 @@ import java.util.Iterator;
  * - Steady glowing ground ring at the player's feet
  * - Slow-drifting orbital beads around the player
  * - Fading translucent ground block trail tiles
- * - Glowing 3D outlines around the player and held items
+ * - Glowing 3D outlines around the player and held items (first & third person)
  */
 public final class AuraRenderer {
     private static final int MAX_TRAIL = 36;
@@ -328,8 +328,8 @@ public final class AuraRenderer {
                 flushMode(0);
             }
 
-            // 4. Glowing outlines on yourself and held items
-            boolean drawSelf = AuraModule.selfOutlineEnabled && thirdPerson;
+            // 4. Glowing outlines on yourself and held items (visible in first-person and third-person)
+            boolean drawSelf = AuraModule.selfOutlineEnabled;
             ItemStack mainHand = player.getMainHandStack();
             ItemStack offHand = player.getOffHandStack();
             boolean drawMain = AuraModule.heldItemOutlineEnabled && mainHand != null && !mainHand.isEmpty();
@@ -348,7 +348,8 @@ public final class AuraRenderer {
                     float x1 = (float) (pPos.x - camPos.x) + halfW;
                     float y1 = (float) (pPos.y - camPos.y) + h;
                     float z1 = (float) (pPos.z - camPos.z) + halfW;
-                    pushBoxOutline(x0, y0, z0, x1, y1, z1, rx, ry, rz, ux, uy, uz, 0.018f, 0.78f * inten * pulse);
+                    float selfAlpha = (thirdPerson ? 0.78f : 0.45f) * inten * pulse;
+                    pushBoxOutline(x0, y0, z0, x1, y1, z1, rx, ry, rz, ux, uy, uz, 0.018f, selfAlpha);
                 }
 
                 if (drawMain || drawOff) {
@@ -361,23 +362,24 @@ public final class AuraRenderer {
                     }
                     Vec3d up = right.crossProduct(look).normalize();
                     Arm mainArm = player.getMainArm();
+                    double forwardDist = thirdPerson ? 0.52 : 0.38;
 
                     if (drawMain) {
-                        double side = (mainArm == Arm.RIGHT) ? 0.36 : -0.36;
-                        Vec3d itemCenter = pPos.add(0.0, player.getStandingEyeHeight() - 0.24, 0.0)
-                                .add(look.multiply(0.52))
+                        double side = (mainArm == Arm.RIGHT) ? 0.34 : -0.34;
+                        Vec3d itemCenter = pPos.add(0.0, player.getStandingEyeHeight() - 0.22, 0.0)
+                                .add(look.multiply(forwardDist))
                                 .add(right.multiply(side))
-                                .add(up.multiply(-0.06));
-                        pushItemOutline(itemCenter, camPos, rx, ry, rz, ux, uy, uz, 0.16f, 0.88f * inten * pulse);
+                                .add(up.multiply(-0.07));
+                        pushItemOutline(itemCenter, camPos, rx, ry, rz, ux, uy, uz, 0.14f, 0.88f * inten * pulse);
                     }
 
                     if (drawOff) {
-                        double side = (mainArm == Arm.RIGHT) ? -0.36 : 0.36;
-                        Vec3d itemCenter = pPos.add(0.0, player.getStandingEyeHeight() - 0.26, 0.0)
-                                .add(look.multiply(0.48))
+                        double side = (mainArm == Arm.RIGHT) ? -0.34 : 0.34;
+                        Vec3d itemCenter = pPos.add(0.0, player.getStandingEyeHeight() - 0.24, 0.0)
+                                .add(look.multiply(forwardDist))
                                 .add(right.multiply(side))
                                 .add(up.multiply(-0.08));
-                        pushItemOutline(itemCenter, camPos, rx, ry, rz, ux, uy, uz, 0.14f, 0.72f * inten * pulse);
+                        pushItemOutline(itemCenter, camPos, rx, ry, rz, ux, uy, uz, 0.12f, 0.72f * inten * pulse);
                     }
                 }
 
