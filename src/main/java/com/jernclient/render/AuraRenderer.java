@@ -26,18 +26,16 @@ import java.util.Deque;
 import java.util.Iterator;
 
 /**
- * Depth-tested 3D GLSL player aura renderer:
- * - Dual-layer body halo billboard around the player
- * - Expanding flat shockwave ring at the player's feet
- * - Curved ribbon arcs + glowing beads spiraling upward around the player
- * - Fading translucent block-top trail tiles
+ * Depth-tested 3D GLSL player aura renderer tuned for smooth, slow motion:
+ * - Soft body halo around the player
+ * - Steady glowing ground ring at the player's feet
+ * - Slow-drifting orbital beads around the player
+ * - Fading translucent ground block trail tiles
  */
 public final class AuraRenderer {
-    private static final int MAX_TRAIL = 32;
-    private static final int RIBBON_COUNT = 3;
-    private static final int RIBBON_SEGS = 22;
-    private static final int RIBBON_BEADS = 14;
-    private static final int MAX_QUADS = 2 + 1 + (RIBBON_COUNT * (RIBBON_SEGS + RIBBON_BEADS)) + MAX_TRAIL;
+    private static final int MAX_TRAIL = 36;
+    private static final int ORB_COUNT = 14;
+    private static final int MAX_QUADS = 1 + 1 + ORB_COUNT + MAX_TRAIL;
     private static final int FLOATS_PER_VERT = 6; // x, y, z, u, v, alpha
     private static final int VERTS_PER_QUAD = 6;
 
@@ -66,7 +64,7 @@ public final class AuraRenderer {
 
             uniform vec3 uAccent;
             uniform float uRingRadius;
-            uniform int uMode; // 0 = halo/bead, 1 = expanding ring, 2 = ground tile, 3 = ribbon arc
+            uniform int uMode; // 0 = orb/halo, 1 = ground ring, 2 = ground tile
 
             out vec4 fragColor;
 
@@ -77,29 +75,24 @@ public final class AuraRenderer {
                 float a;
 
                 if (uMode == 0) {
-                    float core = exp(-d * d * 9.0);
-                    float glow = exp(-d * d * 2.4) * 0.62;
-                    col = mix(uAccent, vec3(1.0, 0.94, 1.0), core * 0.88) * (core + glow);
+                    float core = exp(-d * d * 10.5);
+                    float glow = exp(-d * d * 2.8) * 0.50;
+                    col = mix(uAccent, vec3(1.0, 0.96, 1.0), core * 0.85) * (core + glow);
                     a = (core + glow) * vAlpha;
                 } else if (uMode == 1) {
-                    float rTarget = clamp(uRingRadius, 0.22, 0.90);
-                    float ring = exp(-pow((d - rTarget) * 12.0, 2.0));
-                    float halo = exp(-pow((d - rTarget) * 4.2, 2.0)) * 0.52;
-                    vec3 tint = mix(uAccent, vec3(1.0, 0.52, 0.96), 0.35);
-                    col = mix(tint, vec3(1.0, 0.97, 1.0), ring * 0.86) * (ring + halo);
+                    float rTarget = clamp(uRingRadius, 0.45, 0.72);
+                    float ring = exp(-pow((d - rTarget) * 14.0, 2.0));
+                    float halo = exp(-pow((d - rTarget) * 4.8, 2.0)) * 0.42;
+                    vec3 tint = mix(uAccent, vec3(1.0, 0.78, 1.0), 0.35);
+                    col = mix(tint, vec3(1.0, 0.98, 1.0), ring * 0.82) * (ring + halo);
                     a = (ring + halo) * vAlpha;
-                } else if (uMode == 2) {
-                    float edge = max(abs(p.x), abs(p.y));
-                    float border = smoothstep(0.78, 0.97, edge);
-                    float fill = 0.16 * (1.0 - edge * 0.3);
-                    vec3 tint = mix(uAccent, vec3(1.0, 0.86, 1.0), border * 0.65);
-                    col = tint;
-                    a = (fill + border * 0.72) * vAlpha;
                 } else {
-                    float crossFade = exp(-p.y * p.y * 5.5);
-                    vec3 tint = mix(uAccent, vec3(1.0, 0.62, 0.98), 0.45);
-                    col = mix(tint, vec3(1.0, 0.92, 1.0), crossFade * 0.55);
-                    a = crossFade * vAlpha;
+                    float edge = max(abs(p.x), abs(p.y));
+                    float border = smoothstep(0.82, 0.98, edge);
+                    float fill = 0.08 * (1.0 - edge * 0.25);
+                    vec3 tint = mix(uAccent, vec3(1.0, 0.90, 1.0), border * 0.55);
+                    col = tint;
+                    a = (fill + border * 0.62) * vAlpha;
                 }
 
                 if (a <= 0.004) discard;
@@ -110,7 +103,7 @@ public final class AuraRenderer {
     private static final class TrailTile {
         final int x, y, z;
         float life;
-        final float maxLife = 2.8f;
+        final float maxLife = 3.2f;
 
         TrailTile(int x, int y, int z) {
             this.x = x;
@@ -271,86 +264,53 @@ public final class AuraRenderer {
             if (AuraModule.blockTrailEnabled && !TRAIL.isEmpty()) {
                 VERTS.clear();
                 for (TrailTile t : TRAIL) {
-                    float a = (t.life / t.maxLife) * 0.62f * inten;
+                    float a = (t.life / t.maxLife) * 0.52f * inten;
                     float x0 = (float) (t.x - camPos.x);
                     float y0 = (float) (t.y - camPos.y + 0.02);
                     float z0 = (float) (t.z - camPos.z);
-                    pushFlatQuad(x0 + 0.5f, y0, z0 + 0.5f, 0.49f, a);
+                    pushFlatQuad(x0 + 0.5f, y0, z0 + 0.5f, 0.5f, a);
                 }
                 flushMode(2);
             }
 
-            // 2. Expanding ground shockwave ring at player's feet
+            // 2. Gentle pulsing ground ring at player's feet
             if (AuraModule.groundRingEnabled) {
                 VERTS.clear();
-                float wave = (time * 0.95f) % 1.0f;
-                float ringRadius = 0.25f + wave * 0.58f;
-                float ringFade = (1.0f - wave * wave) * 0.92f * inten;
+                float gentlePulse = 0.58f + 0.05f * (float) Math.sin(time * 1.4);
                 float gx = (float) (pPos.x - camPos.x);
                 float gy = (float) (pPos.y - camPos.y + 0.04);
                 float gz = (float) (pPos.z - camPos.z);
-                GL20.glUniform1f(uRingRadius, ringRadius);
-                pushFlatQuad(gx, gy, gz, 1.25f * rad, ringFade);
+                GL20.glUniform1f(uRingRadius, gentlePulse);
+                pushFlatQuad(gx, gy, gz, 1.35f * rad, 0.85f * inten);
                 flushMode(1);
             }
 
-            // 3. Body halo + curved ribbon arcs + beads (third-person)
+            // 3. Soft body halo + slow-drifting orbital beads (third-person)
             boolean thirdPerson = !mc.options.getPerspective().isFirstPerson();
             if (thirdPerson) {
                 float cx = (float) (pPos.x - camPos.x);
-                float cy = (float) (pPos.y + 0.98 - camPos.y);
+                float cy = (float) (pPos.y + 0.92 - camPos.y);
                 float cz = (float) (pPos.z - camPos.z);
-
-                if (AuraModule.spiralRibbonsEnabled) {
-                    VERTS.clear();
-                    for (int rIdx = 0; rIdx < RIBBON_COUNT; rIdx++) {
-                        float baseAngle = rIdx * ((float) (Math.PI * 2.0) / RIBBON_COUNT);
-                        for (int s = 0; s < RIBBON_SEGS; s++) {
-                            float f0 = s / (float) RIBBON_SEGS;
-                            float f1 = (s + 1) / (float) RIBBON_SEGS;
-                            float p0 = ((time * 0.68f + f0 + rIdx * 0.33f) % 1.0f);
-                            float p1 = ((time * 0.68f + f1 + rIdx * 0.33f) % 1.0f);
-                            float a0 = baseAngle + p0 * 6.28318f * 1.25f + time * 0.95f;
-                            float a1 = baseAngle + p1 * 6.28318f * 1.25f + time * 0.95f;
-                            float r0 = (0.52f + 0.20f * (float) Math.sin(p0 * Math.PI)) * rad;
-                            float r1 = (0.52f + 0.20f * (float) Math.sin(p1 * Math.PI)) * rad;
-
-                            float x0 = cx + (float) Math.cos(a0) * r0;
-                            float z0 = cz + (float) Math.sin(a0) * r0;
-                            float y0 = (float) (pPos.y - camPos.y) + p0 * 2.35f;
-
-                            float x1 = cx + (float) Math.cos(a1) * r1;
-                            float z1 = cz + (float) Math.sin(a1) * r1;
-                            float y1 = (float) (pPos.y - camPos.y) + p1 * 2.35f;
-
-                            float fade = (float) Math.sin(p0 * Math.PI);
-                            pushRibbonSeg(x0, y0, z0, x1, y1, z1, rx, ry, rz, ux, uy, uz, 0.045f * rad, fade * 0.55f * inten);
-                        }
-                    }
-                    flushMode(3);
-                }
 
                 VERTS.clear();
                 if (AuraModule.bodyHaloEnabled) {
-                    float breath = 1.0f + 0.07f * (float) Math.sin(time * 2.5);
-                    pushBillboard(cx, cy, cz, rx, ry, rz, ux, uy, uz, 1.25f * rad * breath, 0.44f * inten);
-                    pushBillboard(cx, cy, cz, rx, ry, rz, ux, uy, uz, 0.72f * rad, 0.34f * inten);
+                    float breath = 1.0f + 0.03f * (float) Math.sin(time * 1.2);
+                    pushBillboard(cx, cy, cz, rx, ry, rz, ux, uy, uz, 1.05f * rad * breath, 0.28f * inten);
                 }
+
                 if (AuraModule.spiralRibbonsEnabled) {
-                    for (int rIdx = 0; rIdx < RIBBON_COUNT; rIdx++) {
-                        float baseAngle = rIdx * ((float) (Math.PI * 2.0) / RIBBON_COUNT);
-                        for (int b = 0; b < RIBBON_BEADS; b++) {
-                            float frac = b / (float) (RIBBON_BEADS - 1);
-                            float phase = ((time * 0.68f + frac + rIdx * 0.33f) % 1.0f);
-                            float angle = baseAngle + phase * 6.28318f * 1.25f + time * 0.95f;
-                            float rDist = (0.52f + 0.20f * (float) Math.sin(phase * Math.PI)) * rad;
-                            float bx = cx + (float) Math.cos(angle) * rDist;
-                            float bz = cz + (float) Math.sin(angle) * rDist;
-                            float by = (float) (pPos.y - camPos.y) + phase * 2.35f;
-                            float fade = (float) Math.sin(phase * Math.PI);
-                            float size = (0.06f + 0.08f * fade) * rad;
-                            pushBillboard(bx, by, bz, rx, ry, rz, ux, uy, uz, size, fade * 0.88f * inten);
-                        }
+                    for (int i = 0; i < ORB_COUNT; i++) {
+                        float baseAngle = (i / (float) ORB_COUNT) * ((float) (Math.PI * 2.0));
+                        float dirSign = (i % 2 == 0) ? 1f : -0.75f;
+                        float angle = baseAngle + time * 0.28f * dirSign;
+                        float orbitR = (0.68f + 0.10f * (float) Math.sin(time * 0.8 + i)) * rad;
+                        float bx = cx + (float) Math.cos(angle) * orbitR;
+                        float bz = cz + (float) Math.sin(angle) * orbitR;
+                        float heightFrac = (i % 5) / 4f;
+                        float bob = 0.08f * (float) Math.sin(time * 1.1 + i * 1.3);
+                        float by = (float) (pPos.y - camPos.y) + 0.22f + heightFrac * 1.45f + bob;
+                        float orbSize = (0.075f + 0.025f * (float) Math.cos(time * 1.0 + i)) * rad;
+                        pushBillboard(bx, by, bz, rx, ry, rz, ux, uy, uz, orbSize, 0.78f * inten);
                     }
                 }
                 flushMode(0);
@@ -413,30 +373,6 @@ public final class AuraRenderer {
         putVert(x0, y0, z0, 0f, 0f, a);
         putVert(x2, y2, z2, 1f, 1f, a);
         putVert(x3, y3, z3, 0f, 1f, a);
-    }
-
-    private static void pushRibbonSeg(float x0, float y0, float z0,
-                                      float x1, float y1, float z1,
-                                      float rx, float ry, float rz,
-                                      float ux, float uy, float uz,
-                                      float halfW, float a) {
-        float dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
-        float camDot = dx * (rx * ux + rz * uz) + dy * (ry * uy);
-        float sideX = (camDot >= 0f) ? rx : ux;
-        float sideY = (camDot >= 0f) ? ry : uy;
-        float sideZ = (camDot >= 0f) ? rz : uz;
-
-        float ax0 = x0 - sideX * halfW, ay0 = y0 - sideY * halfW, az0 = z0 - sideZ * halfW;
-        float bx0 = x0 + sideX * halfW, by0 = y0 + sideY * halfW, bz0 = z0 + sideZ * halfW;
-        float bx1 = x1 + sideX * halfW, by1 = y1 + sideY * halfW, bz1 = z1 + sideZ * halfW;
-        float ax1 = x1 - sideX * halfW, ay1 = y1 - sideY * halfW, az1 = z1 - sideZ * halfW;
-
-        putVert(ax0, ay0, az0, 0f, -1f, a);
-        putVert(bx0, by0, bz0, 0f,  1f, a);
-        putVert(bx1, by1, bz1, 1f,  1f, a);
-        putVert(ax0, ay0, az0, 0f, -1f, a);
-        putVert(bx1, by1, bz1, 1f,  1f, a);
-        putVert(ax1, ay1, az1, 1f, -1f, a);
     }
 
     private static void putVert(float x, float y, float z, float u, float v, float a) {
