@@ -1,6 +1,7 @@
 package com.jernclient.mixin;
 
 import com.jernclient.render.AtmosphereRenderer;
+import com.jernclient.render.AuraRenderer;
 import com.jernclient.render.WorldProjection;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import net.minecraft.client.render.Camera;
@@ -48,5 +49,6 @@ public abstract class WorldRendererMatrixMixin {
             CallbackInfo ci
     ) {
         AtmosphereRenderer.renderWorld3D(camera, positionMatrix, projectionMatrix);
+        AuraRenderer.renderWorld3D(camera, positionMatrix, projectionMatrix);
     }
 }
