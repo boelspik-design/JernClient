@@ -12,7 +12,8 @@ import java.util.Arrays;
 
 /**
  * Thin drawing layer with float-accurate rotated lines, LUT-cached SDF rounded rectangles,
- * and theme-aware card/pill helpers (bubbly glass in Jern Electric, matte obsidian in Jern Cleen).
+ * glass gradients/bloom helpers, and theme-aware card/pill helpers (bubbly glass in Jern Electric,
+ * matte obsidian in Jern Cleen).
  */
 public final class Gfx {
     private static final Identifier LOGO_256 = Identifier.of("jernclient", "textures/gui/logo_256.png");
@@ -172,6 +173,18 @@ public final class Gfx {
         roundRect(c, x - 1, y - 1, w + 2, h + 2, r + 1, Theme.alpha(color, 0.18f * elec));
     }
 
+    /** Theme-independent smooth concentric rounded bloom (no center pile-up behind glass slots). */
+    public static void softRoundGlow(DrawContext c, int x, int y, int w, int h, int r, int spread, int rgb, float maxAlpha) {
+        if (w <= 0 || h <= 0 || spread <= 0 || maxAlpha <= 0.005f) return;
+        int base = rgb & 0x00FFFFFF;
+        for (int d = spread; d >= 1; d--) {
+            float t = 1f - (d - 1) / (float) spread;
+            int ia = Math.max(0, Math.min(255, Math.round(maxAlpha * t * t * 255f)));
+            if (ia <= 0) continue;
+            roundBorder(c, x - d, y - d, w + d * 2, h + d * 2, r + d, (ia << 24) | base);
+        }
+    }
+
     private static boolean useRealBold() {
         return Theme.isBoldText() && Theme.blend() >= 0.5f;
     }
@@ -226,6 +239,19 @@ public final class Gfx {
         if (a == 0 || coverage <= 0.0) return 0;
         int na = (int) Math.round(a * (coverage >= 1.0 ? 1.0 : coverage));
         return na <= 0 ? 0 : (na << 24) | (color & 0x00FFFFFF);
+    }
+
+    /** Linearly interpolates two ARGB colors across t in [0..1]. */
+    private static int lerpArgb(int a, int b, float t) {
+        if (t <= 0f) return a;
+        if (t >= 1f) return b;
+        int aa = (a >>> 24) & 0xFF, ar = (a >>> 16) & 0xFF, ag = (a >>> 8) & 0xFF, ab = a & 0xFF;
+        int ba = (b >>> 24) & 0xFF, br = (b >>> 16) & 0xFF, bg = (b >>> 8) & 0xFF, bb = b & 0xFF;
+        int na = Math.round(aa + (ba - aa) * t);
+        int nr = Math.round(ar + (br - ar) * t);
+        int ng = Math.round(ag + (bg - ag) * t);
+        int nb = Math.round(ab + (bb - ab) * t);
+        return (na << 24) | (nr << 16) | (ng << 8) | nb;
     }
 
     /**
@@ -307,6 +333,96 @@ public final class Gfx {
         }
     }
 
+    /** Anti-aliased rounded rectangle with a smooth vertical ARGB gradient (ideal for frosted glass). */
+    public static void roundGradient(DrawContext c, int x, int y, int w, int h, int r, int topColor, int bottomColor) {
+        if (w <= 0 || h <= 0) return;
+        if ((((topColor | bottomColor) >>> 24) & 0xFF) == 0) return;
+        r = Math.max(0, Math.min(r, Math.min(w, h) / 2));
+        if (r == 0) { gradient(c, x, y, w, h, topColor, bottomColor); return; }
+
+        int denom = Math.max(1, h - 1);
+        int midH = h - 2 * r;
+        if (midH > 0) {
+            int midTop = lerpArgb(topColor, bottomColor, r / (float) denom);
+            int midBot = lerpArgb(topColor, bottomColor, (h - r) / (float) denom);
+            gradient(c, x, y + r, w, midH, midTop, midBot);
+        }
+
+        if (r <= LUT_MAX_R) {
+            CornerFill lut = FILL_LUT[r];
+            for (int i = 0; i < r; i++) {
+                int inset = lut.innerInset[i];
+                int innerW = w - 2 * inset;
+                if (innerW > 0) {
+                    int x1 = x + inset, x2 = x1 + innerW;
+                    int tc = lerpArgb(topColor, bottomColor, (i + 0.5f) / denom);
+                    int bc = lerpArgb(topColor, bottomColor, (h - 1 - i + 0.5f) / denom);
+                    if (((tc >>> 24) & 0xFF) > 0) c.fill(x1, y + i, x2, y + i + 1, tc);
+                    if (((bc >>> 24) & 0xFF) > 0) {
+                        int by = y + h - 1 - i;
+                        c.fill(x1, by, x2, by + 1, bc);
+                    }
+                }
+            }
+            for (int k = 0, n = lut.featherRow.length; k < n; k++) {
+                int i = lut.featherRow[k];
+                int px = lut.featherPx[k];
+                float cov = lut.featherCov[k];
+                int lx = x + px, rx = x + w - 1 - px;
+                int tc = withAlpha(lerpArgb(topColor, bottomColor, (i + 0.5f) / denom), cov);
+                int bc = withAlpha(lerpArgb(topColor, bottomColor, (h - 1 - i + 0.5f) / denom), cov);
+                if (tc != 0) {
+                    int ty = y + i;
+                    c.fill(lx, ty, lx + 1, ty + 1, tc);
+                    c.fill(rx, ty, rx + 1, ty + 1, tc);
+                }
+                if (bc != 0) {
+                    int by = y + h - 1 - i;
+                    c.fill(lx, by, lx + 1, by + 1, bc);
+                    c.fill(rx, by, rx + 1, by + 1, bc);
+                }
+            }
+            return;
+        }
+
+        for (int i = 0; i < r; i++) {
+            double dy = r - i - 0.5;
+            double dx = Math.sqrt(Math.max(0.0, r * r - dy * dy));
+            int innerInset = (int) Math.ceil(r - dx);
+            int innerW = w - 2 * innerInset;
+            int topBase = lerpArgb(topColor, bottomColor, (i + 0.5f) / denom);
+            int botBase = lerpArgb(topColor, bottomColor, (h - 1 - i + 0.5f) / denom);
+            if (innerW > 0) {
+                int x1 = x + innerInset, x2 = x1 + innerW;
+                if (((topBase >>> 24) & 0xFF) > 0) c.fill(x1, y + i, x2, y + i + 1, topBase);
+                if (((botBase >>> 24) & 0xFF) > 0) {
+                    int by = y + h - 1 - i;
+                    c.fill(x1, by, x2, by + 1, botBase);
+                }
+            }
+            for (int px = Math.max(0, innerInset - 2); px < innerInset; px++) {
+                double fx = r - (px + 0.5);
+                double pdist = Math.sqrt(fx * fx + dy * dy) - r;
+                double cov = 1.0 - (pdist + 0.5) / 1.4;
+                if (cov > 0.02) {
+                    int lx = x + px, rx = x + w - 1 - px;
+                    int tc = withAlpha(topBase, cov);
+                    int bc = withAlpha(botBase, cov);
+                    if (tc != 0) {
+                        int ty = y + i;
+                        c.fill(lx, ty, lx + 1, ty + 1, tc);
+                        c.fill(rx, ty, rx + 1, ty + 1, tc);
+                    }
+                    if (bc != 0) {
+                        int by = y + h - 1 - i;
+                        c.fill(lx, by, lx + 1, by + 1, bc);
+                        c.fill(rx, by, rx + 1, by + 1, bc);
+                    }
+                }
+            }
+        }
+    }
+
     /** Crisp 1px anti-aliased rounded hairline border (falls back to border() when r == 0). */
     public static void roundBorder(DrawContext c, int x, int y, int w, int h, int r, int color) {
         if (w <= 0 || h <= 0 || ((color >>> 24) & 0xFF) == 0) return;
@@ -355,6 +471,84 @@ public final class Gfx {
                     c.fill(rx, ty, rx + 1, ty + 1, ec);
                     c.fill(lx, by, lx + 1, by + 1, ec);
                     c.fill(rx, by, rx + 1, by + 1, ec);
+                }
+            }
+        }
+    }
+
+    /** Crisp 1px anti-aliased rounded border with a vertical gradient (specular liquid-glass rim). */
+    public static void roundBorderGradient(DrawContext c, int x, int y, int w, int h, int r, int topColor, int bottomColor) {
+        if (w <= 0 || h <= 0) return;
+        if ((((topColor | bottomColor) >>> 24) & 0xFF) == 0) return;
+        r = Math.max(0, Math.min(r, Math.min(w, h) / 2));
+        if (r == 0) {
+            if (((topColor >>> 24) & 0xFF) > 0) c.fill(x, y, x + w, y + 1, topColor);
+            if (h > 1 && ((bottomColor >>> 24) & 0xFF) > 0) c.fill(x, y + h - 1, x + w, y + h, bottomColor);
+            if (h > 2) {
+                gradient(c, x, y + 1, 1, h - 2, topColor, bottomColor);
+                if (w > 1) gradient(c, x + w - 1, y + 1, 1, h - 2, topColor, bottomColor);
+            }
+            return;
+        }
+
+        int denom = Math.max(1, h - 1);
+        int spanW = w - 2 * r;
+        if (spanW > 0) {
+            if (((topColor >>> 24) & 0xFF) > 0) c.fill(x + r, y, x + r + spanW, y + 1, topColor);
+            if (((bottomColor >>> 24) & 0xFF) > 0) c.fill(x + r, y + h - 1, x + r + spanW, y + h, bottomColor);
+        }
+        int spanH = h - 2 * r;
+        if (spanH > 0) {
+            int sideTop = lerpArgb(topColor, bottomColor, r / (float) denom);
+            int sideBot = lerpArgb(topColor, bottomColor, (h - r) / (float) denom);
+            gradient(c, x, y + r, 1, spanH, sideTop, sideBot);
+            gradient(c, x + w - 1, y + r, 1, spanH, sideTop, sideBot);
+        }
+
+        if (r <= LUT_MAX_R) {
+            CornerBorder lut = BORDER_LUT[r];
+            for (int k = 0, n = lut.px.length; k < n; k++) {
+                float cov = lut.cov[k];
+                int px = lut.px[k], py = lut.py[k];
+                int lx = x + px, rx = x + w - 1 - px;
+                int tc = withAlpha(lerpArgb(topColor, bottomColor, (py + 0.5f) / denom), cov);
+                int bc = withAlpha(lerpArgb(topColor, bottomColor, (h - 1 - py + 0.5f) / denom), cov);
+                if (tc != 0) {
+                    int ty = y + py;
+                    c.fill(lx, ty, lx + 1, ty + 1, tc);
+                    c.fill(rx, ty, rx + 1, ty + 1, tc);
+                }
+                if (bc != 0) {
+                    int by = y + h - 1 - py;
+                    c.fill(lx, by, lx + 1, by + 1, bc);
+                    c.fill(rx, by, rx + 1, by + 1, bc);
+                }
+            }
+            return;
+        }
+
+        for (int py = 0; py < r; py++) {
+            double dy = r - (py + 0.5);
+            int topBase = lerpArgb(topColor, bottomColor, (py + 0.5f) / denom);
+            int botBase = lerpArgb(topColor, bottomColor, (h - 1 - py + 0.5f) / denom);
+            for (int px = 0; px < r; px++) {
+                double dx = r - (px + 0.5);
+                double dist = Math.sqrt(dx * dx + dy * dy) - r;
+                double cov = 1.0 - Math.abs(dist + 0.5);
+                if (cov > 0.04) {
+                    int lx = x + px, rx = x + w - 1 - px;
+                    int tc = withAlpha(topBase, cov);
+                    int bc = withAlpha(botBase, cov);
+                    if (tc != 0) {
+                        int ty = y + py;
+                        c.fill(lx, ty, lx + 1, ty + 1, tc);
+                        c.fill(rx, ty, rx + 1, ty + 1, tc);
+                    }
+                    if (bc != 0) {
+                        int by = y + h - 1 - py;
+                        c.fill(lx, by, lx + 1, by + 1, bc);
+                        c.fill(rx, by, rx + 1, by + 1, bc);
+                    }
                 }
             }
         }
