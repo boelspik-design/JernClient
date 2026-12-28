@@ -7,6 +7,8 @@ import net.minecraft.client.gl.Framebuffer;
 import net.minecraft.client.render.Camera;
 import net.minecraft.client.texture.GlTexture;
 import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.ItemStack;
+import net.minecraft.util.Arm;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Vec3d;
 import org.joml.Matrix4f;
@@ -26,16 +28,19 @@ import java.util.Deque;
 import java.util.Iterator;
 
 /**
- * Depth-tested 3D GLSL player aura renderer tuned for smooth, slow motion:
+ * Depth-tested 3D GLSL player aura renderer:
  * - Soft body halo around the player
  * - Steady glowing ground ring at the player's feet
  * - Slow-drifting orbital beads around the player
  * - Fading translucent ground block trail tiles
+ * - Glowing 3D outlines around the player and held items
  */
 public final class AuraRenderer {
     private static final int MAX_TRAIL = 36;
     private static final int ORB_COUNT = 14;
-    private static final int MAX_QUADS = 1 + 1 + ORB_COUNT + MAX_TRAIL;
+    private static final int BOX_LINE_QUADS = 12;
+    private static final int MAX_OUTLINE_QUADS = BOX_LINE_QUADS * 3; // self + mainhand + offhand
+    private static final int MAX_QUADS = Math.max(1 + 1 + ORB_COUNT + MAX_TRAIL, MAX_OUTLINE_QUADS);
     private static final int FLOATS_PER_VERT = 6; // x, y, z, u, v, alpha
     private static final int VERTS_PER_QUAD = 6;
 
@@ -64,7 +69,7 @@ public final class AuraRenderer {
 
             uniform vec3 uAccent;
             uniform float uRingRadius;
-            uniform int uMode; // 0 = orb/halo, 1 = ground ring, 2 = ground tile
+            uniform int uMode; // 0 = orb/halo, 1 = ground ring, 2 = ground tile, 4 = outline segment
 
             out vec4 fragColor;
 
@@ -86,13 +91,19 @@ public final class AuraRenderer {
                     vec3 tint = mix(uAccent, vec3(1.0, 0.78, 1.0), 0.35);
                     col = mix(tint, vec3(1.0, 0.98, 1.0), ring * 0.82) * (ring + halo);
                     a = (ring + halo) * vAlpha;
-                } else {
+                } else if (uMode == 2) {
                     float edge = max(abs(p.x), abs(p.y));
                     float border = smoothstep(0.82, 0.98, edge);
                     float fill = 0.08 * (1.0 - edge * 0.25);
                     vec3 tint = mix(uAccent, vec3(1.0, 0.90, 1.0), border * 0.55);
                     col = tint;
                     a = (fill + border * 0.62) * vAlpha;
+                } else {
+                    float band = exp(-p.y * p.y * 4.5);
+                    float core = exp(-p.y * p.y * 18.0);
+                    vec3 tint = mix(uAccent, vec3(1.0, 0.72, 1.0), 0.40);
+                    col = mix(tint, vec3(1.0, 0.97, 1.0), core * 0.85) * (band * 0.55 + core * 0.95);
+                    a = (band * 0.45 + core * 0.85) * vAlpha;
                 }
 
                 if (a <= 0.004) discard;
@@ -285,8 +296,9 @@ public final class AuraRenderer {
                 flushMode(1);
             }
 
-            // 3. Soft body halo + slow-drifting orbital beads (third-person)
             boolean thirdPerson = !mc.options.getPerspective().isFirstPerson();
+
+            // 3. Soft body halo + slow-drifting orbital beads (third-person)
             if (thirdPerson) {
                 float cx = (float) (pPos.x - camPos.x);
                 float cy = (float) (pPos.y + 0.92 - camPos.y);
@@ -315,6 +327,62 @@ public final class AuraRenderer {
                 }
                 flushMode(0);
             }
+
+            // 4. Glowing outlines on yourself and held items
+            boolean drawSelf = AuraModule.selfOutlineEnabled && thirdPerson;
+            ItemStack mainHand = player.getMainHandStack();
+            ItemStack offHand = player.getOffHandStack();
+            boolean drawMain = AuraModule.heldItemOutlineEnabled && mainHand != null && !mainHand.isEmpty();
+            boolean drawOff = AuraModule.heldItemOutlineEnabled && offHand != null && !offHand.isEmpty();
+
+            if (drawSelf || drawMain || drawOff) {
+                VERTS.clear();
+                float pulse = 0.82f + 0.18f * (float) Math.sin(time * 2.2);
+
+                if (drawSelf) {
+                    float halfW = player.getWidth() * 0.53f;
+                    float h = player.getHeight() * 1.02f;
+                    float x0 = (float) (pPos.x - camPos.x) - halfW;
+                    float y0 = (float) (pPos.y - camPos.y) - 0.02f;
+                    float z0 = (float) (pPos.z - camPos.z) - halfW;
+                    float x1 = (float) (pPos.x - camPos.x) + halfW;
+                    float y1 = (float) (pPos.y - camPos.y) + h;
+                    float z1 = (float) (pPos.z - camPos.z) + halfW;
+                    pushBoxOutline(x0, y0, z0, x1, y1, z1, rx, ry, rz, ux, uy, uz, 0.018f, 0.78f * inten * pulse);
+                }
+
+                if (drawMain || drawOff) {
+                    Vec3d look = player.getRotationVec(1.0f).normalize();
+                    Vec3d right = look.crossProduct(new Vec3d(0.0, 1.0, 0.0));
+                    if (right.lengthSquared() < 1e-5) {
+                        right = new Vec3d(1.0, 0.0, 0.0);
+                    } else {
+                        right = right.normalize();
+                    }
+                    Vec3d up = right.crossProduct(look).normalize();
+                    Arm mainArm = player.getMainArm();
+
+                    if (drawMain) {
+                        double side = (mainArm == Arm.RIGHT) ? 0.36 : -0.36;
+                        Vec3d itemCenter = pPos.add(0.0, player.getStandingEyeHeight() - 0.24, 0.0)
+                                .add(look.multiply(0.52))
+                                .add(right.multiply(side))
+                                .add(up.multiply(-0.06));
+                        pushItemOutline(itemCenter, camPos, rx, ry, rz, ux, uy, uz, 0.16f, 0.88f * inten * pulse);
+                    }
+
+                    if (drawOff) {
+                        double side = (mainArm == Arm.RIGHT) ? -0.36 : 0.36;
+                        Vec3d itemCenter = pPos.add(0.0, player.getStandingEyeHeight() - 0.26, 0.0)
+                                .add(look.multiply(0.48))
+                                .add(right.multiply(side))
+                                .add(up.multiply(-0.08));
+                        pushItemOutline(itemCenter, camPos, rx, ry, rz, ux, uy, uz, 0.14f, 0.72f * inten * pulse);
+                    }
+                }
+
+                flushMode(4);
+            }
         } catch (Throwable t) {
             glFailed = true;
             System.err.println("[JernClient] AuraRenderer disabled after GL error: " + t.getMessage());
@@ -338,6 +406,66 @@ public final class AuraRenderer {
             if (prevScissor) GL11.glEnable(GL11.GL_SCISSOR_TEST); else GL11.glDisable(GL11.GL_SCISSOR_TEST);
             GL13.glActiveTexture(GL13.GL_TEXTURE0);
         }
+    }
+
+    private static void pushItemOutline(Vec3d center, Vec3d camPos,
+                                        float rx, float ry, float rz,
+                                        float ux, float uy, float uz,
+                                        float half, float a) {
+        float cx = (float) (center.x - camPos.x);
+        float cy = (float) (center.y - camPos.y);
+        float cz = (float) (center.z - camPos.z);
+        pushBoxOutline(cx - half, cy - half, cz - half,
+                cx + half, cy + half, cz + half,
+                rx, ry, rz, ux, uy, uz, 0.012f, a);
+    }
+
+    private static void pushBoxOutline(float x0, float y0, float z0,
+                                       float x1, float y1, float z1,
+                                       float rx, float ry, float rz,
+                                       float ux, float uy, float uz,
+                                       float halfW, float a) {
+        // Bottom 4 edges
+        pushLineQuad(x0, y0, z0, x1, y0, z0, rx, ry, rz, ux, uy, uz, halfW, a);
+        pushLineQuad(x1, y0, z0, x1, y0, z1, rx, ry, rz, ux, uy, uz, halfW, a);
+        pushLineQuad(x1, y0, z1, x0, y0, z1, rx, ry, rz, ux, uy, uz, halfW, a);
+        pushLineQuad(x0, y0, z1, x0, y0, z0, rx, ry, rz, ux, uy, uz, halfW, a);
+
+        // Top 4 edges
+        pushLineQuad(x0, y1, z0, x1, y1, z0, rx, ry, rz, ux, uy, uz, halfW, a);
+        pushLineQuad(x1, y1, z0, x1, y1, z1, rx, ry, rz, ux, uy, uz, halfW, a);
+        pushLineQuad(x1, y1, z1, x0, y1, z1, rx, ry, rz, ux, uy, uz, halfW, a);
+        pushLineQuad(x0, y1, z1, x0, y1, z0, rx, ry, rz, ux, uy, uz, halfW, a);
+
+        // 4 vertical pillars
+        pushLineQuad(x0, y0, z0, x0, y1, z0, rx, ry, rz, ux, uy, uz, halfW, a);
+        pushLineQuad(x1, y0, z0, x1, y1, z0, rx, ry, rz, ux, uy, uz, halfW, a);
+        pushLineQuad(x1, y0, z1, x1, y1, z1, rx, ry, rz, ux, uy, uz, halfW, a);
+        pushLineQuad(x0, y0, z1, x0, y1, z1, rx, ry, rz, ux, uy, uz, halfW, a);
+    }
+
+    private static void pushLineQuad(float x0, float y0, float z0,
+                                     float x1, float y1, float z1,
+                                     float rx, float ry, float rz,
+                                     float ux, float uy, float uz,
+                                     float halfW, float a) {
+        float dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
+        float camDot = dx * (rx * ux + rz * uz) + dy * (ry * uy);
+        float sideX = (camDot >= 0f) ? rx : ux;
+        float sideY = (camDot >= 0f) ? ry : uy;
+        float sideZ = (camDot >= 0f) ? rz : uz;
+
+        float ax0 = x0 - sideX * halfW, ay0 = y0 - sideY * halfW, az0 = z0 - sideZ * halfW;
+        float bx0 = x0 + sideX * halfW, by0 = y0 + sideY * halfW, bz0 = z0 + sideZ * halfW;
+        float bx1 = x1 + sideX * halfW, by1 = y1 + sideY * halfW, bz1 = z1 + sideZ * halfW;
+        float ax1 = x1 - sideX * halfW, ay1 = y1 - sideY * halfW, az1 = z1 - sideZ * halfW;
+
+        putVert(ax0, ay0, az0, 0f, -1f, a);
+        putVert(bx0, by0, bz0, 0f,  1f, a);
+        putVert(bx1, by1, bz1, 1f,  1f, a);
+        putVert(ax0, ay0, az0, 0f, -1f, a);
+        putVert(bx1, by1, bz1, 1f,  1f, a);
+        putVert(ax1, ay1, az1, 1f, -1f, a);
     }
 
     private static void flushMode(int mode) {
