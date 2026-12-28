@@ -29,14 +29,18 @@ public class FogRendererMixin {
         if (factor > 1.0f) factor = 1.0f;
 
         int rgb = AtmosphereModule.accentRgb;
-        float tr = ((rgb >>> 16) & 0xFF) / 255f;
-        float tg = ((rgb >>> 8) & 0xFF) / 255f;
-        float tb = (rgb & 0xFF) / 255f;
+        float ar = ((rgb >>> 16) & 0xFF) / 255f;
+        float ag = ((rgb >>> 8) & 0xFF) / 255f;
+        float ab = (rgb & 0xFF) / 255f;
 
-        // Slightly deepen target fog so it glows against a dark night horizon without washing white
-        float r = fog.x + (tr * 0.80f - fog.x) * factor;
-        float g = fog.y + (tg * 0.60f - fog.y) * factor;
-        float b = fog.z + (tb * 0.90f - fog.z) * factor;
+        // Exact horizon tint from AtmosphereRenderer SKY_FRAG: mix(accent, (0.92, 0.62, 1.0), 0.36)
+        float tr = (ar + (0.92f - ar) * 0.36f) * 0.78f;
+        float tg = (ag + (0.62f - ag) * 0.36f) * 0.70f;
+        float tb = (ab + (1.00f - ab) * 0.36f) * 0.86f;
+
+        float r = fog.x + (tr - fog.x) * factor;
+        float g = fog.y + (tg - fog.y) * factor;
+        float b = fog.z + (tb - fog.z) * factor;
 
         fog.set(r, g, b, fog.w);
         cir.setReturnValue(fog);
