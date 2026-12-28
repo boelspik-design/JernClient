@@ -39,8 +39,7 @@ public abstract class HotbarMixin {
         int sh = this.client.getWindow().getScaledHeight();
 
         int slotSize = 20;
-        int gap = 3;
-        int pad = 3;
+        int gap = 4;
         int totalW = 9 * slotSize + 8 * gap;
         int startX = (sw - totalW) / 2;
         int slotY = sh - 24;
@@ -49,43 +48,44 @@ public abstract class HotbarMixin {
         int glowRgb = AtmosphereModule.accentRgb & 0xFFFFFF;
         int selected = player.getInventory().getSelectedSlot();
 
-        // Subtle outer frosted glass bar backing
-        int barBg = withAlpha(0x0D0A14, 0.28f * op);
-        int barRim = withAlpha(0xE8E4F2, 0.16f * op);
-        Gfx.roundRect(ctx, startX - pad, slotY - pad, totalW + pad * 2, slotSize + pad * 2, 7, barBg);
-        Gfx.roundBorder(ctx, startX - pad, slotY - pad, totalW + pad * 2, slotSize + pad * 2, 7, barRim);
+        int slotTop = withAlpha(mixRgb(0x28213A, glowRgb, 0.14f), 0.44f * op);
+        int slotBot = withAlpha(0x0D0A16, 0.56f * op);
+        int slotRimTop = withAlpha(mixRgb(0xFFFFFF, glowRgb, 0.18f), 0.42f * op);
+        int slotRimBot = withAlpha(0xCFC4E6, 0.14f * op);
 
-        // 9 individual rounded slots
-        int slotBg = withAlpha(0x16141F, 0.48f * op);
-        int slotRim = withAlpha(0xD8D4E6, 0.34f * op);
-        int selGlow = withAlpha(glowRgb, 0.24f * op);
-        int selBg = withAlpha(mixRgb(0x3A344B, glowRgb, 0.22f), 0.62f * op);
-        int selRim = withAlpha(mixRgb(glowRgb, 0xFFFFFF, 0.45f), 0.92f * op);
+        int selTop = withAlpha(mixRgb(0x4D3D70, glowRgb, 0.36f), 0.68f * op);
+        int selBot = withAlpha(mixRgb(0x1E1630, glowRgb, 0.18f), 0.72f * op);
+        int selRimTop = withAlpha(mixRgb(glowRgb, 0xFFFFFF, 0.68f), 0.98f * op);
+        int selRimBot = withAlpha(mixRgb(glowRgb, 0xFFFFFF, 0.20f), 0.64f * op);
 
+        // Pass 1: unselected floating glass tiles
         for (int i = 0; i < 9; i++) {
+            if (i == selected) continue;
             int sx = startX + i * (slotSize + gap);
-            if (i == selected) {
-                Gfx.roundRect(ctx, sx - 1, slotY - 1, slotSize + 2, slotSize + 2, 6, selGlow);
-                Gfx.roundRect(ctx, sx, slotY, slotSize, slotSize, 5, selBg);
-                Gfx.roundBorder(ctx, sx, slotY, slotSize, slotSize, 5, selRim);
-            } else {
-                Gfx.roundRect(ctx, sx, slotY, slotSize, slotSize, 5, slotBg);
-                Gfx.roundBorder(ctx, sx, slotY, slotSize, slotSize, 5, slotRim);
-            }
+            Gfx.roundGradient(ctx, sx, slotY, slotSize, slotSize, 5, slotTop, slotBot);
+            Gfx.roundBorderGradient(ctx, sx, slotY, slotSize, slotSize, 5, slotRimTop, slotRimBot);
         }
 
-        // Offhand slot on the player's opposite side
+        // Offhand floating glass tile
         ItemStack offhand = player.getOffHandStack();
         Arm offArm = player.getMainArm().getOpposite();
         int offX = (offArm == Arm.LEFT)
-                ? (startX - pad - gap - 3 - slotSize)
-                : (startX + totalW + pad + gap + 3);
+                ? (startX - gap - 4 - slotSize)
+                : (startX + totalW + gap + 4);
         if (!offhand.isEmpty()) {
-            Gfx.roundRect(ctx, offX, slotY, slotSize, slotSize, 5, slotBg);
-            Gfx.roundBorder(ctx, offX, slotY, slotSize, slotSize, 5, slotRim);
+            Gfx.roundGradient(ctx, offX, slotY, slotSize, slotSize, 5, slotTop, slotBot);
+            Gfx.roundBorderGradient(ctx, offX, slotY, slotSize, slotSize, 5, slotRimTop, slotRimBot);
         }
 
-        // Vanilla item rendering (counts, durability bars, cooldown overlays)
+        // Pass 2: active slot last so its soft bloom feathers cleanly over adjacent edges
+        if (selected >= 0 && selected < 9) {
+            int sx = startX + selected * (slotSize + gap);
+            Gfx.softRoundGlow(ctx, sx, slotY, slotSize, slotSize, 5, 5, glowRgb, 0.42f * op);
+            Gfx.roundGradient(ctx, sx, slotY, slotSize, slotSize, 5, selTop, selBot);
+            Gfx.roundBorderGradient(ctx, sx, slotY, slotSize, slotSize, 5, selRimTop, selRimBot);
+        }
+
+        // Pass 3: vanilla item icons, counts, cooldowns, and durability bars
         int seed = 1;
         for (int i = 0; i < 9; i++) {
             int sx = startX + i * (slotSize + gap);
@@ -96,19 +96,19 @@ public abstract class HotbarMixin {
             this.renderHotbarItem(ctx, offX + 2, slotY + 2, tickCounter, player, offhand, seed);
         }
 
-        // Minimal rounded hotbar attack cooldown bar
+        // Minimal glowing attack cooldown pill
         if (this.client.options.getAttackIndicator().getValue() == AttackIndicator.HOTBAR) {
             float progress = player.getAttackCooldownProgress(0.5f);
             if (progress < 1.0f) {
                 int indW = 16;
                 int indH = 3;
                 int ix = (offArm == Arm.LEFT)
-                        ? (startX + totalW + pad + 6)
-                        : (startX - pad - 6 - indW);
+                        ? (startX + totalW + 7)
+                        : (startX - 7 - indW);
                 int iy = slotY + (slotSize - indH) / 2;
-                Gfx.roundRect(ctx, ix, iy, indW, indH, 1, withAlpha(0x16141F, 0.55f));
+                Gfx.roundRect(ctx, ix, iy, indW, indH, 1, withAlpha(0x0E0A18, 0.58f));
                 int fillW = Math.max(2, Math.round(indW * progress));
-                Gfx.roundRect(ctx, ix, iy, fillW, indH, 1, selRim);
+                Gfx.roundRect(ctx, ix, iy, fillW, indH, 1, selRimTop);
             }
         }
     }
