@@ -81,7 +81,7 @@ public class AtmosphereModule extends Module implements HudOverlay {
     public AtmosphereModule() {
         super("Atmosphere",
                 "Purple aurora horizon, shooting stars, floating glass cubes, and frosted hotbar.",
-                Category.BASE_FINDING, false);
+                Category.VISUALS, false);
     }
 
     @Override
