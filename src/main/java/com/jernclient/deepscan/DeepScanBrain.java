@@ -301,6 +301,7 @@ public final class DeepScanBrain {
                     existing.id(),
                     existing.dimension(),
                     winner,
+                    takeCand ? cand.archetype() : existing.archetype(),
                     existing.status(),
                     takeCand ? Math.max(finalConf, existing.type() == winner ? existing.confidence() : finalConf) : existing.confidence(),
                     takeCand ? matchPct : existing.matchPct(),
@@ -316,9 +317,6 @@ public final class DeepScanBrain {
                     existing.firstSeenMs(),
                     nowMs
             );
-            if (takeCand) {
-                stored = withArchetype(stored, cand.archetype());
-            }
         }
 
         finds.put(stored.id(), stored);
@@ -466,7 +464,9 @@ public final class DeepScanBrain {
                     BaseType type = BaseType.valueOf(fo.get("type").getAsString());
                     FindStatus status = FindStatus.valueOf(fo.get("status").getAsString());
                     double[] feat = fromJsonArray(fo.getAsJsonArray("features"), new double[FEATURE_COUNT]);
-                    String archetype = fo.has("archetype") ? fo.get("archetype").getAsString() : type.label();
+                    String archetype = (fo.has("archetype") && !fo.get("archetype").isJsonNull())
+                            ? fo.get("archetype").getAsString()
+                            : type.label();
                     StoredFind sf = new StoredFind(
                             fo.get("id").getAsString(),
                             fo.get("dimension").getAsString(),
@@ -598,15 +598,6 @@ public final class DeepScanBrain {
         return ax0 - MERGE_PAD_XZ <= bx1 && ax1 + MERGE_PAD_XZ >= bx0
                 && ay0 - MERGE_PAD_Y <= by1 && ay1 + MERGE_PAD_Y >= by0
                 && az0 - MERGE_PAD_XZ <= bz1 && az1 + MERGE_PAD_XZ >= bz0;
-    }
-
-    private static StoredFind withArchetype(StoredFind f, String archetype) {
-        return new StoredFind(
-                f.id(), f.dimension(), f.type(), archetype, f.status(),
-                f.confidence(), f.matchPct(),
-                f.minX(), f.minY(), f.minZ(), f.maxX(), f.maxY(), f.maxZ(),
-                f.summary(), f.features(), f.learned(), f.firstSeenMs(), f.lastSeenMs()
-        );
     }
 
     private void applyPositiveUpdate(CategoryProfile prof, double[] feat, double lr) {
