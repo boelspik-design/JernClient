@@ -23,15 +23,16 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * Adaptive online-learning memory and persistent JSON store for DeepScan (v2).
+ * Adaptive online-learning memory and persistent JSON store for DeepScan (v3).
+ * Bumping SCHEMA_VERSION automatically clears older cached finds on launch.
  * Merges overlapping detections across ALL base types so a single large farm
  * never splits into overlapping STASH / GAMBLE boxes.
  */
 public final class DeepScanBrain {
-    public static final int SCHEMA_VERSION = 2;
+    public static final int SCHEMA_VERSION = 3;
     public static final int FEATURE_COUNT = 12;
 
-    // Feature indices (v2)
+    // Feature indices (v2/v3)
     public static final int F_DOUBLE_CHEST = 0;
     public static final int F_SHULKER = 1;
     public static final int F_BARREL_SHELF = 2;
@@ -436,7 +437,7 @@ public final class DeepScanBrain {
             if (!parsed.isJsonObject()) return;
             JsonObject root = parsed.getAsJsonObject();
 
-            // Automatically discard poisoned v1 finds/profiles (where farms learned as STASH/GAMBLE).
+            // Automatically discard older schema versions (e.g. ocean kelp false positives).
             int ver = root.has("version") ? root.get("version").getAsInt() : 1;
             if (ver < SCHEMA_VERSION) {
                 dirty = true;
@@ -491,7 +492,7 @@ public final class DeepScanBrain {
                 }
             }
         } catch (Exception ignored) {
-            // Keep clean v2 defaults on parse error.
+            // Keep clean v3 defaults on parse error.
         }
     }
 
