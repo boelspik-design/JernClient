@@ -18,11 +18,13 @@ import com.jernclient.setting.NumberSetting;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
+import net.minecraft.block.ButtonBlock;
 import net.minecraft.block.ChestBlock;
 import net.minecraft.block.ShelfBlock;
 import net.minecraft.block.ShulkerBoxBlock;
 import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.entity.Entity;
 import net.minecraft.text.Text;
@@ -47,13 +49,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * DeepScan: detects large underground STASH, FARM, and GAMBLE layouts,
- * ignores single chests/small builds, and learns from previous finds.
+ * DeepScan v2: accurate underground FARM / STASH / GAMBLE classifier
+ * with single-winner arbitration, full cross-type box merging, and
+ * upgraded tactical 3D visuals + glassmorphic non-overlapping cards.
  */
 public final class DeepScanModule extends Module implements HudOverlay {
     public static volatile DeepScanModule instance;
 
-    /** Optional hook to route alerts into NotificationManager once wired. */
     @FunctionalInterface
     public interface AlertHook {
         void onAlert(String title, String body, BaseType type);
@@ -62,8 +64,8 @@ public final class DeepScanModule extends Module implements HudOverlay {
     public static volatile AlertHook alertHook;
 
     private static final int MAX_RANGE = 12;
-    private static final int MAX_SAMPLES_PER_CHUNK = 180;
-    private static final int MAX_COMBINED_SAMPLES = 720;
+    private static final int MAX_SAMPLES_PER_CHUNK = 240;
+    private static final int MAX_COMBINED_SAMPLES = 1080;
     private static final int MAX_PENDING_TASKS = 3;
     private static final float NEAR_W = 0.05f;
     private static final int[][] SCAN_ORDER;
@@ -82,17 +84,57 @@ public final class DeepScanModule extends Module implements HudOverlay {
         Arrays.sort(SCAN_ORDER, Comparator.comparingInt(o -> o[0] * o[0] + o[1] * o[1]));
     }
 
+    private static final class BoundsAcc {
+        int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
+        double sumY = 0.0;
+        int count = 0;
+
+        void add(int x, int y, int z) {
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (z < minZ) minZ = z;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+            if (z > maxZ) maxZ = z;
+            sumY += y;
+            count++;
+        }
+
+        void merge(BoundsAcc other) {
+            if (other == null || other.count == 0) return;
+            if (other.minX < minX) minX = other.minX;
+            if (other.minY < minY) minY = other.minY;
+            if (other.minZ < minZ) minZ = other.minZ;
+            if (other.maxX > maxX) maxX = other.maxX;
+            if (other.maxY > maxY) maxY = other.maxY;
+            if (other.maxZ > maxZ) maxZ = other.maxZ;
+            sumY += other.sumY;
+            count += other.count;
+        }
+
+        boolean valid() {
+            return count > 0;
+        }
+
+        double avgY() {
+            return count > 0 ? sumY / count : 0.0;
+        }
+    }
+
     private record ChunkSnap(
             int cx, int cz, String dim, long hash, long beHash,
             int chests, int copperChests, int barrels, int shulkers, int shelves,
-            int hoppers, int decoratedPots,
-            int farmland, int crops, int waterBlocks, int caneBamboo,
-            int melonPumpkin, int stems, int composters,
+            int hoppers, int smelters,
+            int farmland, int crops, int caneBamboo, int melonPumpkin, int stems,
+            int kelp, int cactus, int miscPlants,
+            int waterBlocks, int iceBlocks, int composters,
             int dispensers, int droppers, int controls,
             int redstoneDust, int repeaters, int comparators, int observers,
             int pistons, int stickyPistons, int crafters, int redstoneMisc,
-            int rails, int cobwebs, int fences,
+            int normalRails, int poweredRails, int cobwebs, int fences,
             boolean hasSpawner, boolean hasTrialMarker,
+            BoundsAcc contBounds, BoundsAcc farmBounds, BoundsAcc stationBounds,
             long[] chestPts, long[] containerPts, long[] farmPts,
             long[] stationPts, long[] controlPts, long[] redstonePts
     ) {
@@ -100,31 +142,48 @@ public final class DeepScanModule extends Module implements HudOverlay {
             return chests + copperChests + barrels + shulkers + shelves;
         }
 
+        int totalFarmPlants() {
+            return farmland + crops + caneBamboo + melonPumpkin + stems + kelp + cactus + miscPlants;
+        }
+
+        int totalAutomation() {
+            return pistons + stickyPistons + observers;
+        }
+
         int totalRedstoneLogic() {
             return redstoneDust + repeaters + comparators + observers
                     + pistons + stickyPistons + crafters + redstoneMisc;
         }
+    }
 
-        boolean dungeonLike() {
-            return hasSpawner && totalContainers() <= 4 && shulkers == 0 && hoppers == 0;
-        }
+    private record PendingAlert(BaseType type, String archetype, double confidence, double matchPct,
+                                int x, int y, int z, String summary, boolean learned) {}
 
-        boolean mineshaftLike() {
-            return rails >= 3 && (cobwebs >= 1 || fences >= 4) && shulkers == 0 && hoppers <= 1;
-        }
-
-        boolean trialLike() {
-            return hasTrialMarker && shulkers == 0 && hoppers <= 2;
+    private record LabelCard(
+            StoredFind find,
+            double dist,
+            float anchorX,
+            float anchorY,
+            int x0,
+            int y0,
+            int w,
+            int h,
+            String archetype,
+            String confText,
+            String coordsLine,
+            String distText,
+            String detailLine,
+            int baseRgb,
+            int accentRgb
+    ) {
+        LabelCard withY(int newY) {
+            return new LabelCard(find, dist, anchorX, anchorY, x0, newY, w, h,
+                    archetype, confText, coordsLine, distText, detailLine, baseRgb, accentRgb);
         }
     }
 
-    private record PendingAlert(BaseType type, double confidence, double matchPct,
-                                int x, int y, int z, String summary, boolean learned) {}
-
-    private record Bounds(int minX, int minY, int minZ, int maxX, int maxY, int maxZ, double avgY) {}
-
     // --- Scope & categories ---
-    private final BoolSetting singleplayerOnly = add(new BoolSetting("Singleplayer Only", true));
+    private final BoolSetting singleplayerOnly = add(new BoolSetting("Singleplayer Only", false));
     private final BoolSetting detectStash = add(new BoolSetting("Detect Stashes", true));
     private final BoolSetting detectFarm = add(new BoolSetting("Detect Farms", true));
     private final BoolSetting detectGamble = add(new BoolSetting("Detect Gamble", true));
@@ -132,7 +191,7 @@ public final class DeepScanModule extends Module implements HudOverlay {
 
     // --- Hard large-base gates ---
     private final NumberSetting minContainers = add(new NumberSetting("Min Stash Containers", 12.0, 6.0, 64.0, 1.0));
-    private final NumberSetting minFarmBlocks = add(new NumberSetting("Min Farm Blocks", 36.0, 16.0, 200.0, 4.0));
+    private final NumberSetting minFarmBlocks = add(new NumberSetting("Min Farm Blocks", 32.0, 12.0, 200.0, 4.0));
     private final NumberSetting minAlertConf = add(new NumberSetting("Min Alert Conf %", 65.0, 35.0, 95.0, 1.0));
 
     // --- Adaptive learning ---
@@ -148,10 +207,14 @@ public final class DeepScanModule extends Module implements HudOverlay {
     private final BoolSetting sendAlerts = add(new BoolSetting("Alerts", true));
     private final NumberSetting alertCooldownSec = add(new NumberSetting("Alert Cooldown (s)", 30.0, 5.0, 300.0, 5.0));
 
-    // --- World-space markers ---
+    // --- Upgraded visuals ---
     private final BoolSetting showMarkers = add(new BoolSetting("World Markers", true));
+    private final BoolSetting cornerBrackets = add(new BoolSetting("Corner Brackets", true));
+    private final BoolSetting scanSweep = add(new BoolSetting("Scan Sweep", true));
+    private final BoolSetting beaconBeam = add(new BoolSetting("Beacon Beam", true));
+    private final BoolSetting cardDetails = add(new BoolSetting("Card Details", true));
     private final NumberSetting markerRange = add(new NumberSetting("Marker Range", 256.0, 32.0, 1024.0, 16.0));
-    private final NumberSetting markerOpacity = add(new NumberSetting("Marker Opacity", 0.80, 0.15, 1.0, 0.05));
+    private final NumberSetting markerOpacity = add(new NumberSetting("Marker Opacity", 0.88, 0.20, 1.0, 0.04));
     private final BoolSetting showTracers = add(new BoolSetting("Tracers", false));
 
     private final DeepScanBrain brain = new DeepScanBrain();
@@ -172,7 +235,7 @@ public final class DeepScanModule extends Module implements HudOverlay {
     private final Vector4f proj = new Vector4f();
 
     public DeepScanModule() {
-        super("DeepScan", "Flags large underground stash, farm, and gamble bases and learns from finds.", Category.MISC, false);
+        super("DeepScan", "Flags large underground farm, stash, and gamble bases with sleek 3D visuals.", Category.MISC, false);
         instance = this;
         renderFinds = brain.allFinds();
     }
@@ -353,29 +416,30 @@ public final class DeepScanModule extends Module implements HudOverlay {
             }
             Agg agg = Agg.from(hood);
 
-            List<Candidate> cands = new ArrayList<>(3);
-            if (doStash) addIfNotNull(cands, checkStash(dim, agg, maxY, minCont));
-            if (doFarm) addIfNotNull(cands, checkFarm(dim, agg, maxY, minFarm));
-            if (doGamble) addIfNotNull(cands, checkGamble(dim, agg, maxY));
+            // Evaluate all three, then pick ONE winning classification per cluster.
+            Candidate farmCand = checkFarm(dim, agg, maxY, minFarm);
+            Candidate stashCand = checkStash(dim, agg, maxY, minCont, farmCand != null);
+            Candidate gambleCand = checkGamble(dim, agg, maxY, farmCand != null);
 
-            for (Candidate cand : cands) {
-                EvalOutcome out = brain.evaluateAndStore(cand, alertConf, learning, auto, autoConf, nowMs);
-                if (out.find() != null) updated = true;
+            Candidate chosen = arbitrate(farmCand, stashCand, gambleCand, agg, doFarm, doStash, doGamble);
+            if (chosen == null) continue;
 
-                if (alertsOn && out.shouldAlert() && out.find() != null) {
-                    StoredFind sf = out.find();
-                    Long lastMs = lastAlertedMs.get(sf.id());
-                    if (lastMs == null || (nowMs - lastMs) >= alertCdMs) {
-                        lastAlertedMs.put(sf.id(), nowMs);
-                        alertQueue.add(new PendingAlert(
-                                sf.type(), out.finalConfidence(), out.matchPct(),
-                                (int) Math.round(sf.centerX()),
-                                (int) Math.round(sf.centerY()),
-                                (int) Math.round(sf.centerZ()),
-                                sf.summary(),
-                                out.autoLearned()
-                        ));
-                    }
+            EvalOutcome out = brain.evaluateAndStore(chosen, alertConf, learning, auto, autoConf, nowMs);
+            if (out.find() != null) updated = true;
+
+            if (alertsOn && out.shouldAlert() && out.find() != null) {
+                StoredFind sf = out.find();
+                Long lastMs = lastAlertedMs.get(sf.id());
+                if (lastMs == null || (nowMs - lastMs) >= alertCdMs) {
+                    lastAlertedMs.put(sf.id(), nowMs);
+                    alertQueue.add(new PendingAlert(
+                            sf.type(), sf.archetype(), out.finalConfidence(), out.matchPct(),
+                            (int) Math.round(sf.centerX()),
+                            (int) Math.round(sf.centerY()),
+                            (int) Math.round(sf.centerZ()),
+                            sf.summary(),
+                            out.autoLearned()
+                    ));
                 }
             }
         }
@@ -385,64 +449,165 @@ public final class DeepScanModule extends Module implements HudOverlay {
         }
     }
 
-    private static Candidate checkStash(String dim, Agg agg, double maxY, int minContainers) {
+    private static Candidate arbitrate(
+            Candidate farm, Candidate stash, Candidate gamble, Agg agg,
+            boolean allowFarm, boolean allowStash, boolean allowGamble
+    ) {
+        if (farm != null && farm.baseConfidence() >= 58.0) {
+            // Only let STASH override if it's clearly a huge standalone shulker vault.
+            boolean trueShulkerVault = stash != null && agg.shulkers >= 12 && agg.totalFarmPlants() < 20;
+            if (!trueShulkerVault) {
+                return allowFarm ? farm : null;
+            }
+            return allowStash ? stash : null;
+        }
+
+        Candidate best = null;
+        if (allowFarm && farm != null) best = farm;
+        if (allowStash && stash != null && (best == null || stash.baseConfidence() > best.baseConfidence())) {
+            best = stash;
+        }
+        if (allowGamble && gamble != null && (best == null || gamble.baseConfidence() > best.baseConfidence())) {
+            best = gamble;
+        }
+        return best;
+    }
+
+    /**
+     * Catches classic crop farms, kelp/cactus/moss/berry/mushroom farms,
+     * AND large redstone-automated farms (pistons/observers/rails/smelters/crafters).
+     */
+    private static Candidate checkFarm(String dim, Agg agg, double maxY, int minFarmBlocks) {
+        int plants = agg.totalFarmPlants();
+        int auto = agg.totalAutomation();
+        int coreFarm = agg.farmland + agg.crops;
+        int melonTotal = agg.melonPumpkin + agg.stems;
+
+        boolean plantScale = coreFarm >= minFarmBlocks
+                || agg.caneBamboo >= 22
+                || melonTotal >= 14
+                || agg.kelp >= 24
+                || agg.cactus >= 18
+                || agg.miscPlants >= 22
+                || plants >= Math.max(minFarmBlocks, 34);
+
+        boolean autoScale = auto >= 14 && (agg.hoppers >= 4 || agg.poweredRails >= 5
+                || agg.waterBlocks >= 8 || agg.dispensers + agg.droppers >= 4
+                || agg.crafters >= 2 || plants >= 6 || agg.smelters >= 6);
+
+        boolean megaCollectionFarm = agg.hoppers >= 18 && (agg.smelters >= 8
+                || agg.poweredRails >= 6 || agg.crafters >= 3 || agg.iceBlocks >= 10 || plants >= 10);
+
+        if (!plantScale && !autoScale && !megaCollectionFarm) {
+            return null;
+        }
+
+        BoundsAcc b = agg.farmBounds;
+        if (!b.valid() || b.avgY() > maxY) return null;
+
+        double align = alignmentRatio(agg.farmPts, 6, true);
+        if (!autoScale && !megaCollectionFarm && align < 0.30 && agg.hoppers < 2 && agg.waterBlocks < 4) {
+            return null; // ignore wild scattered pumpkins/reeds
+        }
+
+        double score = 0.0;
+        score += Math.min(34.0,
+                agg.farmland * 0.38 + agg.crops * 0.36 + agg.caneBamboo * 0.78
+                        + melonTotal * 1.40 + agg.kelp * 0.65 + agg.cactus * 0.80 + agg.miscPlants * 0.65);
+        score += Math.min(30.0,
+                auto * 1.10 + agg.poweredRails * 1.6 + agg.smelters * 1.3 + agg.crafters * 2.5);
+        score += Math.min(18.0,
+                agg.waterBlocks * 0.55 + agg.hoppers * 1.10 + agg.composters * 1.8 + agg.iceBlocks * 0.8);
+        if (align >= 0.40) score += Math.min(16.0, align * 18.0);
+        if (b.avgY() < 52.0) score += 8.0;
+
+        String arch;
+        if (agg.kelp >= 20 || (agg.smelters >= 10 && agg.waterBlocks >= 8)) {
+            arch = "KELP FARM";
+        } else if (melonTotal >= 14) {
+            arch = "MELON/PUMP";
+        } else if (agg.caneBamboo >= 22) {
+            arch = "CANE/BAMBOO";
+        } else if (auto >= 16) {
+            arch = "AUTO FARM";
+        } else if (agg.smelters >= 10) {
+            arch = "SMELTER";
+        } else {
+            arch = "CROP FARM";
+        }
+
+        int doublePairs = countDoubleChests(agg.chestPts);
+        double[] feat = buildFeatures(agg, doublePairs, 0.0, align, b.avgY());
+        String summary = auto > 0
+                ? auto + " auto · " + agg.hoppers + " hop · " + (plants > 0 ? plants + " crops" : agg.smelters + " smelt")
+                : plants + " crops · " + agg.waterBlocks + " water · " + agg.hoppers + " hop";
+
+        return new Candidate(dim, BaseType.FARM, arch, clamp(score, 0.0, 100.0),
+                b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ, summary, feat);
+    }
+
+    /** Hard-gated STASH detector: skips single chests, dungeons, AND farm collection rooms. */
+    private static Candidate checkStash(String dim, Agg agg, double maxY, int minContainers, boolean farmPresent) {
         int totalCont = agg.totalContainers();
         if (totalCont < minContainers && !(agg.shulkers >= 3 && totalCont >= 6)) {
             return null;
         }
-        Bounds b = boundsOf(agg.containerPts);
-        if (b == null || b.avgY > maxY) return null;
+        BoundsAcc b = agg.contBounds;
+        if (!b.valid() || b.avgY() > maxY) return null;
+
+        int plants = agg.totalFarmPlants();
+        int auto = agg.totalAutomation();
+
+        // Heavy farm/automation collection walls with few/no shulkers are NOT stashes.
+        if (agg.shulkers < 4 && (plants >= 14 || auto >= 12 || agg.poweredRails >= 6 || agg.smelters >= 8)) {
+            return null;
+        }
+        if (farmPresent && agg.shulkers < 12) {
+            return null;
+        }
 
         int doublePairs = countDoubleChests(agg.chestPts);
         double align = alignmentRatio(agg.containerPts, 6, true);
 
         double score = 0.0;
         score += Math.min(34.0, (agg.chests + agg.copperChests * 1.1 + agg.barrels * 1.05 + agg.shelves * 0.9) * 1.15);
-        score += Math.min(26.0, agg.shulkers * 7.5);
-        score += Math.min(18.0, agg.hoppers * 2.0);
+        score += Math.min(30.0, agg.shulkers * 7.5);
+        score += Math.min(16.0, agg.hoppers * 1.5);
         score += Math.min(12.0, doublePairs * 0.9);
-        if (align >= 0.40) score += Math.min(18.0, align * 20.0);
-        if (b.avgY < 52.0) score += 8.0;
+        if (align >= 0.40) score += Math.min(16.0, align * 18.0);
+        if (b.avgY() < 52.0) score += 6.0;
 
-        if (agg.dungeonLike) score -= 28.0;
-        else if (agg.mineshaftLike) score -= 24.0;
-        else if (agg.trialLike) score -= 20.0;
+        // Penalize farm/redstone automation bleed
+        if (auto >= 6) score -= Math.min(28.0, auto * 1.8);
+        if (plants >= 8) score -= Math.min(24.0, plants * 1.1);
+        if (agg.dungeonLike()) score -= 28.0;
+        else if (agg.mineshaftLike()) score -= 24.0;
+        else if (agg.trialLike()) score -= 20.0;
 
-        double[] feat = buildFeatures(agg, doublePairs, align, 0.0, b.avgY);
-        String summary = (agg.chests + agg.copperChests) + " chests, "
-                + agg.barrels + " barrels, " + agg.shulkers + " shulkers, " + agg.hoppers + " hoppers";
-        return new Candidate(dim, BaseType.STASH, clamp(score, 0.0, 100.0),
+        if (score < 40.0) return null;
+
+        String arch = agg.shulkers >= 6 ? "SHULKER VAULT" : (doublePairs >= 8 ? "CHEST STASH" : "STORAGE");
+        double[] feat = buildFeatures(agg, doublePairs, align, 0.0, b.avgY());
+        String summary = (agg.chests + agg.copperChests) + " ch · " + agg.barrels + " brl · "
+                + agg.shulkers + " shulk · " + agg.hoppers + " hop";
+
+        return new Candidate(dim, BaseType.STASH, arch, clamp(score, 0.0, 100.0),
                 b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ, summary, feat);
     }
 
-    private static Candidate checkFarm(String dim, Agg agg, double maxY, int minFarmBlocks) {
-        int coreFarm = agg.farmland + agg.crops;
-        int melonTotal = agg.melonPumpkin + agg.stems;
-        if (coreFarm < minFarmBlocks && agg.caneBamboo < 28 && melonTotal < 16) {
-            return null;
-        }
-        Bounds b = boundsOf(agg.farmPts);
-        if (b == null || b.avgY > maxY) return null;
+    /**
+     * Hard-gated GAMBLE detector: ONLY real player controls (buttons/levers/lecterns)
+     * paired with dispenser/dropper bays — strictly rejects automated farms!
+     */
+    private static Candidate checkGamble(String dim, Agg agg, double maxY, boolean farmPresent) {
+        if (farmPresent) return null;
+        if (agg.totalFarmPlants() >= 10) return null;
+        if (agg.pistons + agg.stickyPistons >= 10) return null;
+        if (agg.observers >= 12) return null;
+        if (agg.poweredRails >= 6) return null;
+        if (agg.smelters >= 6) return null;
+        if (agg.hoppers >= 16 && agg.controls < 6) return null;
 
-        double align = alignmentRatio(agg.farmPts, 4, true);
-        if (align < 0.35 && agg.hoppers < 2 && agg.waterBlocks < 4) {
-            return null;
-        }
-
-        double score = 0.0;
-        score += Math.min(36.0, agg.farmland * 0.35 + agg.crops * 0.32 + agg.caneBamboo * 0.72 + melonTotal * 1.45);
-        score += Math.min(18.0, agg.waterBlocks * 0.8 + agg.hoppers * 2.2 + agg.composters * 2.0);
-        if (align >= 0.45) score += Math.min(20.0, align * 20.0);
-        if (b.avgY < 52.0) score += 8.0;
-
-        double[] feat = buildFeatures(agg, 0, 0.0, align, b.avgY);
-        String summary = agg.farmland + " farm, " + agg.crops + " crops, "
-                + agg.caneBamboo + " cane/bam, " + agg.hoppers + " hoppers";
-        return new Candidate(dim, BaseType.FARM, clamp(score, 0.0, 100.0),
-                b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ, summary, feat);
-    }
-
-    private static Candidate checkGamble(String dim, Agg agg, double maxY) {
         int devices = agg.dispensers + agg.droppers;
         int logic = agg.totalRedstoneLogic();
         if (devices < 3 || agg.controls < 3 || logic < 6) {
@@ -452,30 +617,31 @@ public final class DeepScanModule extends Module implements HudOverlay {
         List<int[]> stations = clusterStations(agg.stationPts, 3);
         int paired = 0;
         for (int[] st : stations) {
-            if (hasNearby(agg.controlPts, st[0], st[1], st[2], 4)
-                    || hasNearby(agg.redstonePts, st[0], st[1], st[2], 4)) {
+            // Require an actual button/lever/lectern right near the station!
+            if (hasNearby(agg.controlPts, st[0], st[1], st[2], 4)) {
                 paired++;
             }
         }
         if (paired < 2) return null;
 
-        Bounds b = boundsOf(agg.stationPts);
-        if (b == null || b.avgY > maxY) return null;
+        BoundsAcc b = agg.stationBounds;
+        if (!b.valid() || b.avgY() > maxY) return null;
 
         double yUniform = levelConsistency(stations);
         double score = 0.0;
         score += Math.min(28.0, paired * 8.5);
-        score += Math.min(18.0, devices * 2.1);
-        score += Math.min(20.0, logic * 1.1);
-        score += Math.min(12.0, agg.controls * 1.6);
+        score += Math.min(18.0, devices * 2.0);
+        score += Math.min(18.0, logic * 1.0);
+        score += Math.min(14.0, agg.controls * 2.2);
         if (yUniform >= 0.65) score += 10.0;
-        if (b.avgY < 52.0) score += 6.0;
+        if (b.avgY() < 52.0) score += 6.0;
 
         double cap = (paired >= 4 && logic >= 12) ? 88.0 : 76.0;
-        double[] feat = buildFeatures(agg, 0, 0.0, 0.0, b.avgY);
-        String summary = paired + " bays, " + devices + " disp/drop, "
-                + agg.controls + " controls, " + logic + " logic (possible)";
-        return new Candidate(dim, BaseType.GAMBLE, clamp(score, 0.0, cap),
+        String arch = paired >= 4 ? "CASINO HALL" : "DISPENSER BAY";
+        double[] feat = buildFeatures(agg, 0, 0.0, 0.0, b.avgY());
+        String summary = paired + " bays · " + devices + " disp · " + agg.controls + " btn · " + logic + " logic";
+
+        return new Candidate(dim, BaseType.GAMBLE, arch, clamp(score, 0.0, cap),
                 b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ, summary, feat);
     }
 
@@ -484,14 +650,15 @@ public final class DeepScanModule extends Module implements HudOverlay {
         f[DeepScanBrain.F_DOUBLE_CHEST] = clamp(doublePairs / 16.0, 0.0, 1.0);
         f[DeepScanBrain.F_SHULKER] = clamp(agg.shulkers / 12.0, 0.0, 1.0);
         f[DeepScanBrain.F_BARREL_SHELF] = clamp((agg.barrels + agg.copperChests + agg.shelves) / 28.0, 0.0, 1.0);
-        f[DeepScanBrain.F_HOPPER] = clamp(agg.hoppers / 20.0, 0.0, 1.0);
+        f[DeepScanBrain.F_HOPPER] = clamp(agg.hoppers / 24.0, 0.0, 1.0);
         f[DeepScanBrain.F_STORAGE_ALIGN] = clamp(storAlign, 0.0, 1.0);
-        f[DeepScanBrain.F_FARM_SCALE] = clamp((agg.farmland + agg.crops + agg.caneBamboo + agg.melonPumpkin * 2.0) / 140.0, 0.0, 1.0);
-        f[DeepScanBrain.F_FARM_INFRA] = clamp((agg.waterBlocks * 0.5 + agg.composters * 2.0 + agg.hoppers * 1.5) / 30.0, 0.0, 1.0);
+        f[DeepScanBrain.F_FARM_PLANT] = clamp(agg.totalFarmPlants() / 120.0, 0.0, 1.0);
+        f[DeepScanBrain.F_FARM_AUTO] = clamp((agg.totalAutomation() * 1.2 + agg.poweredRails * 1.5
+                + agg.smelters * 1.4 + agg.crafters * 2.0 + agg.waterBlocks * 0.35 + agg.iceBlocks * 0.8) / 70.0, 0.0, 1.0);
         f[DeepScanBrain.F_FARM_ALIGN] = clamp(farmAlign, 0.0, 1.0);
         f[DeepScanBrain.F_DISP_DROP] = clamp((agg.dispensers + agg.droppers) / 14.0, 0.0, 1.0);
-        f[DeepScanBrain.F_CONTROLS] = clamp(agg.controls / 18.0, 0.0, 1.0);
-        f[DeepScanBrain.F_REDSTONE] = clamp(agg.totalRedstoneLogic() / 45.0, 0.0, 1.0);
+        f[DeepScanBrain.F_CONTROLS] = clamp(agg.controls / 14.0, 0.0, 1.0);
+        f[DeepScanBrain.F_REDSTONE] = clamp(agg.totalRedstoneLogic() / 50.0, 0.0, 1.0);
         f[DeepScanBrain.F_DEPTH] = clamp((62.0 - avgY) / 120.0, 0.0, 1.0);
         return f;
     }
@@ -506,8 +673,8 @@ public final class DeepScanModule extends Module implements HudOverlay {
 
         int dist = (int) Math.round(Math.hypot(a.x() - mc.player.getX(), a.z() - mc.player.getZ()));
         String learnTag = a.learned() ? " [LEARNED]" : "";
-        String title = "DeepScan | " + a.type().label() + " " + Math.round(a.confidence())
-                + "% (Match " + Math.round(a.matchPct()) + "%)" + learnTag;
+        String title = "DeepScan | " + a.archetype() + " " + Math.round(a.confidence())
+                + "% (M:" + Math.round(a.matchPct()) + "%)" + learnTag;
         String body = a.x() + ", " + a.y() + ", " + a.z() + " (" + dist + "m) | " + a.summary();
 
         AlertHook hook = alertHook;
@@ -533,59 +700,383 @@ public final class DeepScanModule extends Module implements HudOverlay {
 
         String dim = mc.world.getRegistryKey().getValue().toString();
         Entity cam = mc.getCameraEntity() != null ? mc.getCameraEntity() : mc.player;
+        double camX = cam.getX(), camY = cam.getY(), camZ = cam.getZ();
         double maxDist = markerRange.get();
-        float alpha = markerOpacity.get().floatValue();
-        boolean tracers = showTracers.get();
+        float baseOpacity = markerOpacity.get().floatValue();
+        boolean useBrackets = cornerBrackets.get();
+        boolean useSweep = scanSweep.get();
+        boolean useBeam = beaconBeam.get();
+        boolean useTracers = showTracers.get();
+        boolean showDetails = cardDetails.get();
+
+        double timeSec = (System.currentTimeMillis() % 60_000L) / 1000.0;
+        List<LabelCard> cards = new ArrayList<>();
 
         for (StoredFind f : list) {
             if (!f.dimension().equals(dim) || f.status() == FindStatus.REJECTED) continue;
 
             double cx = f.centerX(), cy = f.centerY(), cz = f.centerZ();
-            double dist = Math.sqrt(Math.pow(cx - cam.getX(), 2)
-                    + Math.pow(cy - cam.getY(), 2) + Math.pow(cz - cam.getZ(), 2));
+            double dist = Math.sqrt((cx - camX) * (cx - camX) + (cy - camY) * (cy - camY) + (cz - camZ) * (cz - camZ));
             if (dist > maxDist) continue;
 
-            int baseCol = 0xFF000000 | f.type().rgb();
-            int coreCol = Theme.alpha(baseCol, alpha);
-            int glowCol = Theme.alpha(baseCol, alpha * 0.28f);
+            // Smooth distance fade at far edge of marker range
+            float distFade = dist > maxDist * 0.78
+                    ? clamp01((float) ((maxDist - dist) / (maxDist * 0.22)))
+                    : 1.0f;
+            float alpha = baseOpacity * (0.25f + 0.75f * distFade);
 
-            drawBox(ctx, sw, sh, f.minX(), f.minY(), f.minZ(), f.maxX() + 1.0, f.maxY() + 1.0, f.maxZ() + 1.0,
-                    glowCol, coreCol, 1.8f);
+            int baseRgb = 0xFF000000 | f.type().rgb();
+            int accentRgb = 0xFF000000 | f.type().accentRgb();
+            int white = 0xFFFFFFFF;
 
-            if (tracers) {
-                WorldProjection.toClip(cx, cy, cz, proj);
-                if (proj.w >= NEAR_W) {
-                    float tx = (proj.x / proj.w * 0.5f + 0.5f) * sw;
-                    float ty = (0.5f - proj.y / proj.w * 0.5f) * sh;
-                    if (Float.isFinite(tx) && Float.isFinite(ty)) {
-                        Gfx.smoothLine(ctx, sw * 0.5f, sh * 0.90f, tx, ty, Theme.alpha(baseCol, alpha * 0.45f), 1.2f);
-                    }
-                }
+            double x0 = f.minX(), y0 = f.minY(), z0 = f.minZ();
+            double x1 = f.maxX() + 1.0, y1 = f.maxY() + 1.0, z1 = f.maxZ() + 1.0;
+
+            // 1. Subtle depth-shaded structural frame
+            drawDepthWireBox(ctx, sw, sh, x0, y0, z0, x1, y1, z1, camX, camY, camZ, dist, baseRgb, alpha);
+
+            // 2. Ground footprint corner ticks (subtle anchor)
+            drawGroundFrame(ctx, sw, sh, x0, y0, z0, x1, z1, baseRgb, alpha * 0.45f);
+
+            // 3. Sleek animated horizontal scanner ring
+            if (useSweep && (y1 - y0) >= 1.5) {
+                double phase = ((timeSec * 0.28) + (f.id().hashCode() & 0xFF) * 0.01) % 1.0;
+                double wave = 0.5 - 0.5 * Math.cos(phase * Math.PI * 2.0);
+                double trailPhase = (phase + 0.94) % 1.0;
+                double trailWave = 0.5 - 0.5 * Math.cos(trailPhase * Math.PI * 2.0);
+
+                float edgeFade = (float) Math.sin(wave * Math.PI);
+                double sy = y0 + (y1 - y0) * (0.04 + 0.92 * wave);
+                double ty = y0 + (y1 - y0) * (0.04 + 0.92 * trailWave);
+
+                drawHorizLoop(ctx, sw, sh, x0, ty, z0, x1, z1, baseRgb, alpha * 0.16f * edgeFade, 1.0f);
+                drawHorizLoop(ctx, sw, sh, x0, sy, z0, x1, z1, accentRgb, alpha * (0.20f + 0.50f * edgeFade), 1.3f);
             }
 
-            if (mc.textRenderer != null) {
-                WorldProjection.toClip(cx, f.maxY() + 1.5, cz, proj);
-                if (proj.w >= NEAR_W) {
-                    float sx = (proj.x / proj.w * 0.5f + 0.5f) * sw;
-                    float sy = (0.5f - proj.y / proj.w * 0.5f) * sh;
-                    if (Float.isFinite(sx) && Float.isFinite(sy) && sx >= 0 && sx <= sw && sy >= 0 && sy <= sh) {
-                        String prefix = f.status() == FindStatus.CONFIRMED ? "[OK] " : "";
-                        String line1 = prefix + f.type().label() + " " + Math.round(f.confidence())
-                                + "%  M:" + Math.round(f.matchPct()) + "%";
-                        String line2 = (int) Math.round(cx) + ", " + (int) Math.round(cy) + ", "
-                                + (int) Math.round(cz) + " (" + Math.round(dist) + "m)";
-                        int w = Math.max(mc.textRenderer.getWidth(line1), mc.textRenderer.getWidth(line2)) + 8;
-                        int x0 = clampInt(Math.round(sx - w * 0.5f), 2, Math.max(2, sw - w - 2));
-                        int y0 = clampInt(Math.round(sy - 22), 2, Math.max(2, sh - 22));
+            // 4. Tactical 3D L-corner brackets with soft glow + white-hot core
+            if (useBrackets) {
+                drawCornerBrackets(ctx, sw, sh, x0, y0, z0, x1, y1, z1, baseRgb, accentRgb, white, alpha);
+            }
 
-                        ctx.fill(x0, y0, x0 + w, y0 + 20, Theme.alpha(0xFF0D1117, Math.min(0.85f, alpha)));
-                        ctx.fill(x0, y0, x0 + 2, y0 + 20, coreCol);
-                        ctx.drawTextWithShadow(mc.textRenderer, line1, x0 + 5, y0 + 2, coreCol);
-                        ctx.drawTextWithShadow(mc.textRenderer, line2, x0 + 5, y0 + 11, Theme.alpha(0xFFE6EDF3, alpha));
+            // 5. Beacon pillar + floating diamond reticle above center
+            double anchorY = y1 + (useBeam ? Math.min(7.5, Math.max(3.0, dist * 0.04)) : 1.4);
+            if (useBeam) {
+                drawBeacon(ctx, sw, sh, cx, y1, anchorY, cz, baseRgb, accentRgb, white, alpha, timeSec);
+            }
+
+            // Project anchor point for diamond + leader line + badge
+            WorldProjection.toClip(cx, anchorY, cz, proj);
+            if (proj.w < NEAR_W) {
+                // Fallback to box center if top anchor sits behind camera
+                WorldProjection.toClip(cx, cy, cz, proj);
+            }
+            if (proj.w >= NEAR_W) {
+                float sx = (proj.x / proj.w * 0.5f + 0.5f) * sw;
+                float sy = (0.5f - proj.y / proj.w * 0.5f) * sh;
+
+                if (Float.isFinite(sx) && Float.isFinite(sy)) {
+                    if (useTracers) {
+                        Gfx.smoothLine(ctx, sw * 0.5f, sh * 0.92f, sx, sy, Theme.alpha(baseRgb, alpha * 0.18f), 3.0f);
+                        Gfx.smoothLine(ctx, sw * 0.5f, sh * 0.92f, sx, sy, Theme.alpha(accentRgb, alpha * 0.55f), 1.1f);
+                    }
+
+                    if (sx >= -30 && sx <= sw + 30 && sy >= -30 && sy <= sh + 30) {
+                        drawReticleDiamond(ctx, sx, sy, 4.5f, baseRgb, accentRgb, white, alpha);
+
+                        if (mc.textRenderer != null) {
+                            LabelCard card = buildCard(mc.textRenderer, f, dist, sx, sy, sw, sh, showDetails, baseRgb, accentRgb);
+                            cards.add(card);
+                        }
                     }
                 }
             }
         }
+
+        // 6. De-overlap badge cards vertically so labels NEVER collide
+        if (mc.textRenderer != null && !cards.isEmpty()) {
+            cards.sort(Comparator.comparingDouble(LabelCard::dist));
+            List<LabelCard> placed = resolveOverlaps(cards, sh);
+            for (LabelCard c : placed) {
+                drawGlassCard(ctx, mc.textRenderer, c, baseOpacity);
+            }
+        }
+    }
+
+    private void drawDepthWireBox(
+            DrawContext ctx, int sw, int sh,
+            double x0, double y0, double z0, double x1, double y1, double z1,
+            double camX, double camY, double camZ, double centerDist,
+            int baseRgb, float alpha
+    ) {
+        double[][] edges = {
+                {x0, y0, z0, x1, y0, z0}, {x1, y0, z0, x1, y0, z1}, {x1, y0, z1, x0, y0, z1}, {x0, y0, z1, x0, y0, z0},
+                {x0, y1, z0, x1, y1, z0}, {x1, y1, z0, x1, y1, z1}, {x1, y1, z1, x0, y1, z1}, {x0, y1, z1, x0, y1, z0},
+                {x0, y0, z0, x0, y1, z0}, {x1, y0, z0, x1, y1, z0}, {x1, y0, z1, x1, y1, z1}, {x0, y0, z1, x0, y1, z1}
+        };
+        double span = Math.max(8.0, Math.sqrt((x1 - x0) * (x1 - x0) + (z1 - z0) * (z1 - z0)) * 0.5);
+        for (double[] e : edges) {
+            double mx = (e[0] + e[3]) * 0.5, my = (e[1] + e[4]) * 0.5, mz = (e[2] + e[5]) * 0.5;
+            double ed = Math.sqrt((mx - camX) * (mx - camX) + (my - camY) * (my - camY) + (mz - camZ) * (mz - camZ));
+            float depth = clamp01((float) (1.0 - (ed - (centerDist - span)) / (span * 2.2)));
+            float ea = alpha * (0.10f + 0.22f * depth);
+            drawSimpleSeg(ctx, sw, sh, e[0], e[1], e[2], e[3], e[4], e[5], Theme.alpha(baseRgb, ea), 1.0f);
+        }
+    }
+
+    private void drawGroundFrame(
+            DrawContext ctx, int sw, int sh,
+            double x0, double y0, double z0, double x1, double z1,
+            int baseRgb, float alpha
+    ) {
+        double y = y0 + 0.04;
+        int col = Theme.alpha(baseRgb, alpha * 0.55f);
+        // Subtle dashed inner perimeter ticks at base floor
+        double dx = (x1 - x0) * 0.14;
+        double dz = (z1 - z0) * 0.14;
+        drawSimpleSeg(ctx, sw, sh, x0 + dx, y, z0, x1 - dx, y, z0, col, 1.0f);
+        drawSimpleSeg(ctx, sw, sh, x0 + dx, y, z1, x1 - dx, y, z1, col, 1.0f);
+        drawSimpleSeg(ctx, sw, sh, x0, y, z0 + dz, x0, y, z1 - dz, col, 1.0f);
+        drawSimpleSeg(ctx, sw, sh, x1, y, z0 + dz, x1, y, z1 - dz, col, 1.0f);
+    }
+
+    private void drawHorizLoop(
+            DrawContext ctx, int sw, int sh,
+            double x0, double y, double z0, double x1, double z1,
+            int rgb, float alpha, float width
+    ) {
+        if (alpha <= 0.02f) return;
+        int glow = Theme.alpha(rgb, alpha * 0.28f);
+        int core = Theme.alpha(rgb, alpha);
+        drawGlowSeg(ctx, sw, sh, x0, y, z0, x1, y, z0, glow, core, width);
+        drawGlowSeg(ctx, sw, sh, x1, y, z0, x1, y, z1, glow, core, width);
+        drawGlowSeg(ctx, sw, sh, x1, y, z1, x0, y, z1, glow, core, width);
+        drawGlowSeg(ctx, sw, sh, x0, y, z1, x0, y, z0, glow, core, width);
+    }
+
+    private void drawCornerBrackets(
+            DrawContext ctx, int sw, int sh,
+            double x0, double y0, double z0, double x1, double y1, double z1,
+            int baseRgb, int accentRgb, int white, float alpha
+    ) {
+        double wx = x1 - x0, wy = y1 - y0, wz = z1 - z0;
+        double lx = Math.min(wx * 0.40, Math.max(1.2, Math.min(wx * 0.22, 8.5)));
+        double ly = Math.min(wy * 0.40, Math.max(1.0, Math.min(wy * 0.26, 5.5)));
+        double lz = Math.min(wz * 0.40, Math.max(1.2, Math.min(wz * 0.22, 8.5)));
+
+        int glow = Theme.alpha(baseRgb, alpha * 0.28f);
+        int core = Theme.alpha(accentRgb, alpha * 0.95f);
+        int hot = Theme.alpha(white, alpha * 0.50f);
+
+        double[] xs = {x0, x1}, ys = {y0, y1}, zs = {z0, z1};
+        for (int ix = 0; ix < 2; ix++) {
+            double cx = xs[ix], sx = ix == 0 ? lx : -lx;
+            for (int iy = 0; iy < 2; iy++) {
+                double cy = ys[iy], sy = iy == 0 ? ly : -ly;
+                for (int iz = 0; iz < 2; iz++) {
+                    double cz = zs[iz], sz = iz == 0 ? lz : -lz;
+                    drawTripleSeg(ctx, sw, sh, cx, cy, cz, cx + sx, cy, cz, glow, core, hot, 2.0f);
+                    drawTripleSeg(ctx, sw, sh, cx, cy, cz, cx, cy + sy, cz, glow, core, hot, 2.0f);
+                    drawTripleSeg(ctx, sw, sh, cx, cy, cz, cx, cy, cz + sz, glow, core, hot, 2.0f);
+                }
+            }
+        }
+    }
+
+    private void drawBeacon(
+            DrawContext ctx, int sw, int sh,
+            double cx, double yStart, double yTop, double cz,
+            int baseRgb, int accentRgb, int white, float alpha, double timeSec
+    ) {
+        double pulse = 0.80 + 0.20 * Math.sin(timeSec * 3.4);
+        double midY = (yStart + yTop) * 0.5;
+        drawGlowSeg(ctx, sw, sh, cx, yStart, cz, cx, midY, cz,
+                Theme.alpha(baseRgb, alpha * 0.14f * (float) pulse),
+                Theme.alpha(baseRgb, alpha * 0.42f * (float) pulse), 1.3f);
+        drawTripleSeg(ctx, sw, sh, cx, midY, cz, cx, yTop, cz,
+                Theme.alpha(baseRgb, alpha * 0.24f * (float) pulse),
+                Theme.alpha(accentRgb, alpha * 0.85f * (float) pulse),
+                Theme.alpha(white, alpha * 0.50f * (float) pulse), 1.4f);
+
+        // Ground-top cross tick
+        double r = 1.1;
+        int ringCol = Theme.alpha(accentRgb, alpha * 0.55f);
+        drawSimpleSeg(ctx, sw, sh, cx - r, yStart + 0.05, cz, cx + r, yStart + 0.05, cz, ringCol, 1.0f);
+        drawSimpleSeg(ctx, sw, sh, cx, yStart + 0.05, cz - r, cx, yStart + 0.05, cz + r, ringCol, 1.0f);
+    }
+
+    private static void drawReticleDiamond(
+            DrawContext ctx, float x, float y, float r,
+            int baseRgb, int accentRgb, int white, float alpha
+    ) {
+        int glow = Theme.alpha(baseRgb, alpha * 0.35f);
+        int core = Theme.alpha(accentRgb, alpha);
+        Gfx.smoothLine(ctx, x, y - r, x + r, y, glow, 3.4f);
+        Gfx.smoothLine(ctx, x + r, y, x, y + r, glow, 3.4f);
+        Gfx.smoothLine(ctx, x, y + r, x - r, y, glow, 3.4f);
+        Gfx.smoothLine(ctx, x - r, y, x, y - r, glow, 3.4f);
+
+        Gfx.smoothLine(ctx, x, y - r, x + r, y, core, 1.25f);
+        Gfx.smoothLine(ctx, x + r, y, x, y + r, core, 1.25f);
+        Gfx.smoothLine(ctx, x, y + r, x - r, y, core, 1.25f);
+        Gfx.smoothLine(ctx, x - r, y, x, y - r, core, 1.25f);
+
+        int ix = Math.round(x), iy = Math.round(y);
+        ctx.fill(ix - 1, iy - 1, ix + 1, iy + 1, Theme.alpha(white, alpha * 0.95f));
+    }
+
+    private static LabelCard buildCard(
+            TextRenderer tr, StoredFind f, double dist,
+            float sx, float sy, int sw, int sh, boolean showDetails,
+            int baseRgb, int accentRgb
+    ) {
+        String ok = f.status() == FindStatus.CONFIRMED ? "✓ " : "";
+        String arch = ok + f.archetype();
+        String confText = Math.round(f.confidence()) + "%";
+        String coordsLine = (int) Math.round(f.centerX()) + ", "
+                + (int) Math.round(f.centerY()) + ", " + (int) Math.round(f.centerZ());
+        String distText = Math.round(dist) + "m";
+        String detailLine = showDetails ? f.summary() : "";
+
+        int row1W = 10 + tr.getWidth(arch) + 12 + tr.getWidth(confText) + 10;
+        int row2W = tr.getWidth(coordsLine) + 10 + tr.getWidth(distText);
+        int row3W = showDetails ? tr.getWidth(detailLine) : 0;
+        int contentW = Math.max(row1W, Math.max(row2W, row3W));
+
+        int w = contentW + 14;
+        int h = showDetails ? 42 : 31;
+
+        int x0 = clampInt(Math.round(sx - w * 0.5f), 6, Math.max(6, sw - w - 6));
+        int y0 = clampInt(Math.round(sy - h - 14), 6, Math.max(6, sh - h - 6));
+
+        return new LabelCard(f, dist, sx, sy, x0, y0, w, h,
+                arch, confText, coordsLine, distText, detailLine, baseRgb, accentRgb);
+    }
+
+    private static List<LabelCard> resolveOverlaps(List<LabelCard> sorted, int sh) {
+        List<LabelCard> placed = new ArrayList<>(sorted.size());
+        for (LabelCard c : sorted) {
+            int y = c.y0();
+            for (int tries = 0; tries < 10; tries++) {
+                LabelCard hit = findOverlap(placed, c.x0(), y, c.w(), c.h());
+                if (hit == null) break;
+                int upY = hit.y0() - c.h() - 5;
+                if (upY >= 6) {
+                    y = upY;
+                } else {
+                    y = clampInt(hit.y0() + hit.h() + 5, 6, Math.max(6, sh - c.h() - 6));
+                }
+            }
+            placed.add(c.withY(y));
+        }
+        return placed;
+    }
+
+    private static LabelCard findOverlap(List<LabelCard> placed, int x, int y, int w, int h) {
+        for (LabelCard p : placed) {
+            if (x - 4 < p.x0() + p.w() && x + w + 4 > p.x0()
+                    && y - 4 < p.y0() + p.h() && y + h + 4 > p.y0()) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private static void drawGlassCard(DrawContext ctx, TextRenderer tr, LabelCard c, float alpha) {
+        int x0 = c.x0(), y0 = c.y0(), w = c.w(), h = c.h();
+
+        // Crisp subtle leader line connecting diamond reticle to card edge
+        float cardAttachX = clampFloat(c.anchorX(), x0 + 10, x0 + w - 10);
+        float cardAttachY = c.anchorY() >= y0 + h ? y0 + h : y0;
+        if (Math.hypot(cardAttachX - c.anchorX(), cardAttachY - c.anchorY()) > 4.0) {
+            Gfx.smoothLine(ctx, c.anchorX(), c.anchorY(), cardAttachX, cardAttachY,
+                    Theme.alpha(c.baseRgb(), alpha * 0.25f), 2.5f);
+            Gfx.smoothLine(ctx, c.anchorX(), c.anchorY(), cardAttachX, cardAttachY,
+                    Theme.alpha(c.accentRgb(), alpha * 0.72f), 1.0f);
+        }
+
+        // Outer soft neon shadow halo
+        int halo = Theme.alpha(c.baseRgb(), alpha * 0.14f);
+        ctx.fill(x0 - 1, y0 + 1, x0 + w + 1, y0 + h - 1, halo);
+        ctx.fill(x0 + 1, y0 - 1, x0 + w - 1, y0 + h + 1, halo);
+
+        // Obsidian glass body (1px chamfered rounded corners)
+        int bg = Theme.alpha(0xFF0A0E17, Math.min(0.88f, alpha * 0.94f));
+        ctx.fill(x0 + 1, y0, x0 + w - 1, y0 + h, bg);
+        ctx.fill(x0, y0 + 1, x0 + w, y0 + h - 1, bg);
+
+        // Top specular sheen
+        ctx.fill(x0 + 2, y0 + 1, x0 + w - 2, y0 + 2, Theme.alpha(0xFFFFFFFF, alpha * 0.11f));
+
+        // 1px tinted hairline border
+        int border = Theme.alpha(c.baseRgb(), alpha * 0.42f);
+        ctx.fill(x0 + 2, y0, x0 + w - 2, y0 + 1, border);
+        ctx.fill(x0 + 2, y0 + h - 1, x0 + w - 2, y0 + h, border);
+        ctx.fill(x0, y0 + 2, x0 + 1, y0 + h - 2, border);
+        ctx.fill(x0 + w - 1, y0 + 2, x0 + w, y0 + h - 2, border);
+
+        // Glowing left accent strip
+        ctx.fill(x0 + 1, y0 + 2, x0 + 3, y0 + h - 2, Theme.alpha(c.accentRgb(), alpha * 0.95f));
+
+        // Status pip + header archetype
+        int textX = x0 + 7;
+        ctx.fill(textX, y0 + 6, textX + 4, y0 + 10, Theme.alpha(c.accentRgb(), alpha));
+        ctx.drawTextWithShadow(tr, c.archetype(), textX + 7, y0 + 4, Theme.alpha(0xFFF8FAFC, alpha));
+
+        // Inline confidence pill on the right
+        int confW = tr.getWidth(c.confText()) + 6;
+        int pillX = x0 + w - confW - 5;
+        ctx.fill(pillX, y0 + 3, pillX + confW, y0 + 13, Theme.alpha(c.baseRgb(), alpha * 0.28f));
+        ctx.fill(pillX, y0 + 3, pillX + confW, y0 + 4, Theme.alpha(c.accentRgb(), alpha * 0.55f));
+        ctx.drawTextWithShadow(tr, c.confText(), pillX + 3, y0 + 4, Theme.alpha(c.accentRgb(), alpha));
+
+        // Thin confidence bar
+        int barX = textX;
+        int barW = w - 12;
+        int barY = y0 + 15;
+        ctx.fill(barX, barY, barX + barW, barY + 2, Theme.alpha(0xFF1E293B, alpha * 0.85f));
+        int fillW = Math.max(2, (int) Math.round(barW * clamp01((float) (c.find().confidence() / 100.0))));
+        ctx.fill(barX, barY, barX + fillW, barY + 2, Theme.alpha(c.baseRgb(), alpha * 0.92f));
+        ctx.fill(barX + Math.max(0, fillW - 3), barY, barX + fillW, barY + 2, Theme.alpha(c.accentRgb(), alpha));
+
+        // Coords + distance
+        ctx.drawTextWithShadow(tr, c.coordsLine(), textX, y0 + 20, Theme.alpha(0xFFE2E8F0, alpha));
+        int dw = tr.getWidth(c.distText());
+        ctx.drawTextWithShadow(tr, c.distText(), x0 + w - dw - 5, y0 + 20, Theme.alpha(c.accentRgb(), alpha * 0.95f));
+
+        // Summary line
+        if (!c.detailLine().isEmpty()) {
+            ctx.drawTextWithShadow(tr, c.detailLine(), textX, y0 + 30, Theme.alpha(0xFF94A3B8, alpha * 0.95f));
+        }
+    }
+
+    private void drawSimpleSeg(DrawContext ctx, int sw, int sh,
+                               double x0, double y0, double z0,
+                               double x1, double y1, double z1,
+                               int color, float width) {
+        if (!WorldProjection.clipSegment(x0, y0, z0, x1, y1, z1, sw, sh, seg)) return;
+        if (Math.hypot(seg[2] - seg[0], seg[3] - seg[1]) < 0.35) return;
+        Gfx.smoothLine(ctx, seg[0], seg[1], seg[2], seg[3], color, width);
+    }
+
+    private void drawGlowSeg(DrawContext ctx, int sw, int sh,
+                             double x0, double y0, double z0,
+                             double x1, double y1, double z1,
+                             int glow, int core, float width) {
+        if (!WorldProjection.clipSegment(x0, y0, z0, x1, y1, z1, sw, sh, seg)) return;
+        if (Math.hypot(seg[2] - seg[0], seg[3] - seg[1]) < 0.35) return;
+        Gfx.smoothLine(ctx, seg[0], seg[1], seg[2], seg[3], glow, width + 2.4f);
+        Gfx.smoothLine(ctx, seg[0], seg[1], seg[2], seg[3], core, width);
+    }
+
+    private void drawTripleSeg(DrawContext ctx, int sw, int sh,
+                               double x0, double y0, double z0,
+                               double x1, double y1, double z1,
+                               int glow, int core, int hot, float width) {
+        if (!WorldProjection.clipSegment(x0, y0, z0, x1, y1, z1, sw, sh, seg)) return;
+        if (Math.hypot(seg[2] - seg[0], seg[3] - seg[1]) < 0.35) return;
+        Gfx.smoothLine(ctx, seg[0], seg[1], seg[2], seg[3], glow, width + 3.0f);
+        Gfx.smoothLine(ctx, seg[0], seg[1], seg[2], seg[3], core, width);
+        Gfx.smoothLine(ctx, seg[0], seg[1], seg[2], seg[3], hot, Math.max(0.6f, width * 0.38f));
     }
 
     private ChunkSnap extractSnap(WorldChunk chunk, String dim, long beHash) {
@@ -594,14 +1085,19 @@ public final class DeepScanModule extends Module implements HudOverlay {
         int startZ = cp.getStartZ();
 
         int chests = 0, copperChests = 0, barrels = 0, shulkers = 0, shelves = 0;
-        int hoppers = 0, decoratedPots = 0;
-        int farmland = 0, crops = 0, waterBlocks = 0, caneBamboo = 0;
-        int melonPumpkin = 0, stems = 0, composters = 0;
+        int hoppers = 0, smelters = 0;
+        int farmland = 0, crops = 0, caneBamboo = 0, melonPumpkin = 0, stems = 0;
+        int kelp = 0, cactus = 0, miscPlants = 0;
+        int waterBlocks = 0, iceBlocks = 0, composters = 0;
         int dispensers = 0, droppers = 0, controls = 0;
         int redstoneDust = 0, repeaters = 0, comparators = 0, observers = 0;
         int pistons = 0, stickyPistons = 0, crafters = 0, redstoneMisc = 0;
-        int rails = 0, cobwebs = 0, fences = 0;
+        int normalRails = 0, poweredRails = 0, cobwebs = 0, fences = 0;
         boolean hasSpawner = false, hasTrialMarker = false;
+
+        BoundsAcc contBounds = new BoundsAcc();
+        BoundsAcc farmBounds = new BoundsAcc();
+        BoundsAcc stationBounds = new BoundsAcc();
 
         LongBuf chestBuf = new LongBuf(MAX_SAMPLES_PER_CHUNK);
         LongBuf contBuf = new LongBuf(MAX_SAMPLES_PER_CHUNK);
@@ -613,37 +1109,46 @@ public final class DeepScanModule extends Module implements HudOverlay {
         for (BlockEntity be : chunk.getBlockEntities().values()) {
             Block b = be.getCachedState().getBlock();
             BlockPos bp = be.getPos();
-            long packed = packPos(bp.getX(), bp.getY(), bp.getZ());
+            int bx = bp.getX(), by = bp.getY(), bz = bp.getZ();
+            long packed = packPos(bx, by, bz);
 
             if (b instanceof ShulkerBoxBlock) {
                 shulkers++;
+                contBounds.add(bx, by, bz);
                 contBuf.add(packed);
             } else if (b instanceof ChestBlock) {
                 if (b == Blocks.CHEST || b == Blocks.TRAPPED_CHEST) chests++;
                 else copperChests++;
+                contBounds.add(bx, by, bz);
                 chestBuf.add(packed);
                 contBuf.add(packed);
             } else if (b == Blocks.BARREL) {
                 barrels++;
+                contBounds.add(bx, by, bz);
                 contBuf.add(packed);
             } else if (b instanceof ShelfBlock) {
                 shelves++;
+                contBounds.add(bx, by, bz);
                 contBuf.add(packed);
             } else if (b == Blocks.HOPPER) {
                 hoppers++;
                 redBuf.add(packed);
-            } else if (b == Blocks.DECORATED_POT) {
-                decoratedPots++;
+            } else if (b == Blocks.SMOKER || b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE) {
+                smelters++;
+                farmBounds.add(bx, by, bz);
             } else if (b == Blocks.DISPENSER) {
                 dispensers++;
+                stationBounds.add(bx, by, bz);
                 statBuf.add(packed);
                 redBuf.add(packed);
             } else if (b == Blocks.DROPPER) {
                 droppers++;
+                stationBounds.add(bx, by, bz);
                 statBuf.add(packed);
                 redBuf.add(packed);
             } else if (b == Blocks.CRAFTER) {
                 crafters++;
+                farmBounds.add(bx, by, bz);
                 redBuf.add(packed);
             } else if (b == Blocks.SPAWNER) {
                 hasSpawner = true;
@@ -659,7 +1164,7 @@ public final class DeepScanModule extends Module implements HudOverlay {
             if (sec == null || sec.isEmpty() || !sec.hasAny(DeepScanModule::isRelevantBlock)) {
                 continue;
             }
-            boolean hasFarmSignal = sec.hasAny(DeepScanModule::isFarmBlock);
+            boolean secHasFarmCue = sec.hasAny(DeepScanModule::isFarmCueBlock);
             int secY = bottomY + (i << 4);
 
             for (int ly = 0; ly < 16; ly++) {
@@ -667,32 +1172,61 @@ public final class DeepScanModule extends Module implements HudOverlay {
                 for (int lx = 0; lx < 16; lx++) {
                     int wx = startX + lx;
                     for (int lz = 0; lz < 16; lz++) {
+                        int wz = startZ + lz;
                         Block b = sec.getBlockState(lx, ly, lz).getBlock();
                         if (b == Blocks.WATER) {
-                            if (hasFarmSignal) waterBlocks++;
+                            if (secHasFarmCue) waterBlocks++;
                             continue;
                         }
-                        long p = packPos(wx, wy, startZ + lz);
+                        long p = packPos(wx, wy, wz);
 
                         if (b == Blocks.FARMLAND) {
                             farmland++;
+                            farmBounds.add(wx, wy, wz);
                             farmBuf.add(p);
                         } else if (b == Blocks.WHEAT || b == Blocks.CARROTS || b == Blocks.POTATOES
-                                || b == Blocks.BEETROOTS || b == Blocks.NETHER_WART) {
+                                || b == Blocks.BEETROOTS || b == Blocks.NETHER_WART
+                                || b == Blocks.TORCHFLOWER || b == Blocks.PITCHER_CROP) {
                             crops++;
+                            farmBounds.add(wx, wy, wz);
                             farmBuf.add(p);
                         } else if (b == Blocks.SUGAR_CANE || b == Blocks.BAMBOO) {
                             caneBamboo++;
+                            farmBounds.add(wx, wy, wz);
                             farmBuf.add(p);
                         } else if (b == Blocks.MELON || b == Blocks.PUMPKIN) {
                             melonPumpkin++;
+                            farmBounds.add(wx, wy, wz);
                             farmBuf.add(p);
                         } else if (b == Blocks.MELON_STEM || b == Blocks.ATTACHED_MELON_STEM
                                 || b == Blocks.PUMPKIN_STEM || b == Blocks.ATTACHED_PUMPKIN_STEM) {
                             stems++;
+                            farmBounds.add(wx, wy, wz);
                             farmBuf.add(p);
+                        } else if (b == Blocks.KELP || b == Blocks.KELP_PLANT) {
+                            kelp++;
+                            farmBounds.add(wx, wy, wz);
+                            farmBuf.add(p);
+                        } else if (b == Blocks.CACTUS) {
+                            cactus++;
+                            farmBounds.add(wx, wy, wz);
+                            farmBuf.add(p);
+                        } else if (b == Blocks.SEA_PICKLE || b == Blocks.SWEET_BERRY_BUSH
+                                || b == Blocks.CAVE_VINES || b == Blocks.CAVE_VINES_PLANT
+                                || b == Blocks.COCOA || b == Blocks.MOSS_BLOCK
+                                || b == Blocks.CHORUS_PLANT || b == Blocks.CHORUS_FLOWER
+                                || b == Blocks.POINTED_DRIPSTONE || b == Blocks.RED_MUSHROOM
+                                || b == Blocks.BROWN_MUSHROOM || b == Blocks.CRIMSON_FUNGUS
+                                || b == Blocks.WARPED_FUNGUS) {
+                            miscPlants++;
+                            farmBounds.add(wx, wy, wz);
+                            farmBuf.add(p);
+                        } else if (b == Blocks.PACKED_ICE || b == Blocks.BLUE_ICE) {
+                            iceBlocks++;
+                            if (secHasFarmCue) farmBounds.add(wx, wy, wz);
                         } else if (b == Blocks.COMPOSTER) {
                             composters++;
+                            farmBounds.add(wx, wy, wz);
                         } else if (b == Blocks.REDSTONE_WIRE) {
                             redstoneDust++;
                             redBuf.add(p);
@@ -704,24 +1238,33 @@ public final class DeepScanModule extends Module implements HudOverlay {
                             redBuf.add(p);
                         } else if (b == Blocks.OBSERVER) {
                             observers++;
+                            farmBounds.add(wx, wy, wz);
+                            farmBuf.add(p);
                             redBuf.add(p);
                         } else if (b == Blocks.PISTON) {
                             pistons++;
+                            farmBounds.add(wx, wy, wz);
+                            farmBuf.add(p);
                             redBuf.add(p);
                         } else if (b == Blocks.STICKY_PISTON) {
                             stickyPistons++;
+                            farmBounds.add(wx, wy, wz);
+                            farmBuf.add(p);
                             redBuf.add(p);
                         } else if (b == Blocks.REDSTONE_TORCH || b == Blocks.REDSTONE_WALL_TORCH
                                 || b == Blocks.REDSTONE_BLOCK || b == Blocks.TARGET) {
                             redstoneMisc++;
                             redBuf.add(p);
-                        } else if (b == Blocks.LEVER || b == Blocks.STONE_BUTTON || b == Blocks.OAK_BUTTON
-                                || b == Blocks.NOTE_BLOCK || b == Blocks.REDSTONE_LAMP
-                                || b == Blocks.LECTERN || b == Blocks.TRIPWIRE_HOOK) {
+                        } else if (b == Blocks.LEVER || b == Blocks.LECTERN || b instanceof ButtonBlock) {
+                            // ONLY real interactive controls — NOT note blocks, lamps, or tripwire hooks!
                             controls++;
                             ctrlBuf.add(p);
+                        } else if (b == Blocks.POWERED_RAIL || b == Blocks.DETECTOR_RAIL || b == Blocks.ACTIVATOR_RAIL) {
+                            poweredRails++;
+                            farmBounds.add(wx, wy, wz);
+                            farmBuf.add(p);
                         } else if (b == Blocks.RAIL) {
-                            rails++;
+                            normalRails++;
                         } else if (b == Blocks.COBWEB) {
                             cobwebs++;
                         } else if (b == Blocks.OAK_FENCE || b == Blocks.DARK_OAK_FENCE) {
@@ -732,71 +1275,67 @@ public final class DeepScanModule extends Module implements HudOverlay {
             }
         }
 
+        // Only fold collection hoppers/chests into a farm box when this chunk clearly contains farm tech.
+        if (farmland + crops + caneBamboo + melonPumpkin + stems + kelp + cactus + miscPlants >= 4
+                || pistons + stickyPistons + observers >= 3
+                || poweredRails >= 2
+                || smelters >= 3) {
+            farmBounds.merge(contBounds);
+        }
+
         long hash = beHash;
-        hash = hash * 31L + farmland + (crops << 5) + (caneBamboo << 10);
+        hash = hash * 31L + farmland + (crops << 5) + (caneBamboo << 9) + (kelp << 13);
         hash = hash * 31L + redstoneDust + (repeaters << 4) + (comparators << 8) + (observers << 12);
         hash = hash * 31L + pistons + (stickyPistons << 4) + (dispensers << 8) + (droppers << 12);
-        hash = hash * 31L + controls + (rails << 6) + (melonPumpkin << 12);
+        hash = hash * 31L + controls + (poweredRails << 6) + (melonPumpkin << 11) + (smelters << 15);
 
         return new ChunkSnap(
                 cp.x, cp.z, dim, hash, beHash,
-                chests, copperChests, barrels, shulkers, shelves, hoppers, decoratedPots,
-                farmland, crops, waterBlocks, caneBamboo, melonPumpkin, stems, composters,
-                dispensers, droppers, controls, redstoneDust, repeaters, comparators, observers,
+                chests, copperChests, barrels, shulkers, shelves, hoppers, smelters,
+                farmland, crops, caneBamboo, melonPumpkin, stems, kelp, cactus, miscPlants,
+                waterBlocks, iceBlocks, composters,
+                dispensers, droppers, controls,
+                redstoneDust, repeaters, comparators, observers,
                 pistons, stickyPistons, crafters, redstoneMisc,
-                rails, cobwebs, fences, hasSpawner, hasTrialMarker,
+                normalRails, poweredRails, cobwebs, fences,
+                hasSpawner, hasTrialMarker,
+                contBounds, farmBounds, stationBounds,
                 chestBuf.toArray(), contBuf.toArray(), farmBuf.toArray(),
                 statBuf.toArray(), ctrlBuf.toArray(), redBuf.toArray()
         );
     }
 
-    private void drawBox(DrawContext ctx, int sw, int sh,
-                         double x0, double y0, double z0,
-                         double x1, double y1, double z1,
-                         int feather, int core, float w) {
-        drawSeg(ctx, sw, sh, x0, y0, z0, x1, y0, z0, feather, core, w);
-        drawSeg(ctx, sw, sh, x1, y0, z0, x1, y0, z1, feather, core, w);
-        drawSeg(ctx, sw, sh, x1, y0, z1, x0, y0, z1, feather, core, w);
-        drawSeg(ctx, sw, sh, x0, y0, z1, x0, y0, z0, feather, core, w);
-        drawSeg(ctx, sw, sh, x0, y1, z0, x1, y1, z0, feather, core, w);
-        drawSeg(ctx, sw, sh, x1, y1, z0, x1, y1, z1, feather, core, w);
-        drawSeg(ctx, sw, sh, x1, y1, z1, x0, y1, z1, feather, core, w);
-        drawSeg(ctx, sw, sh, x0, y1, z1, x0, y1, z0, feather, core, w);
-        drawSeg(ctx, sw, sh, x0, y0, z0, x0, y1, z0, feather, core, w);
-        drawSeg(ctx, sw, sh, x1, y0, z0, x1, y1, z0, feather, core, w);
-        drawSeg(ctx, sw, sh, x1, y0, z1, x1, y1, z1, feather, core, w);
-        drawSeg(ctx, sw, sh, x0, y0, z1, x0, y1, z1, feather, core, w);
-    }
-
-    private void drawSeg(DrawContext ctx, int sw, int sh,
-                         double x0, double y0, double z0,
-                         double x1, double y1, double z1,
-                         int feather, int core, float w) {
-        if (!WorldProjection.clipSegment(x0, y0, z0, x1, y1, z1, sw, sh, seg)) return;
-        if (Math.hypot(seg[2] - seg[0], seg[3] - seg[1]) < 0.35) return;
-        Gfx.smoothLine(ctx, seg[0], seg[1], seg[2], seg[3], feather, w + 2.0f);
-        Gfx.smoothLine(ctx, seg[0], seg[1], seg[2], seg[3], core, w);
-    }
-
-    private static boolean isFarmBlock(BlockState state) {
+    private static boolean isFarmCueBlock(BlockState state) {
         Block b = state.getBlock();
         return b == Blocks.FARMLAND || b == Blocks.WHEAT || b == Blocks.CARROTS
                 || b == Blocks.POTATOES || b == Blocks.BEETROOTS || b == Blocks.NETHER_WART
+                || b == Blocks.TORCHFLOWER || b == Blocks.PITCHER_CROP
                 || b == Blocks.SUGAR_CANE || b == Blocks.BAMBOO || b == Blocks.MELON
                 || b == Blocks.PUMPKIN || b == Blocks.MELON_STEM || b == Blocks.PUMPKIN_STEM
-                || b == Blocks.ATTACHED_MELON_STEM || b == Blocks.ATTACHED_PUMPKIN_STEM;
+                || b == Blocks.ATTACHED_MELON_STEM || b == Blocks.ATTACHED_PUMPKIN_STEM
+                || b == Blocks.KELP || b == Blocks.KELP_PLANT || b == Blocks.CACTUS
+                || b == Blocks.SEA_PICKLE || b == Blocks.SWEET_BERRY_BUSH
+                || b == Blocks.CAVE_VINES || b == Blocks.CAVE_VINES_PLANT
+                || b == Blocks.COCOA || b == Blocks.MOSS_BLOCK
+                || b == Blocks.CHORUS_PLANT || b == Blocks.CHORUS_FLOWER
+                || b == Blocks.POINTED_DRIPSTONE || b == Blocks.RED_MUSHROOM
+                || b == Blocks.BROWN_MUSHROOM || b == Blocks.CRIMSON_FUNGUS
+                || b == Blocks.WARPED_FUNGUS
+                || b == Blocks.PISTON || b == Blocks.STICKY_PISTON || b == Blocks.OBSERVER
+                || b == Blocks.POWERED_RAIL || b == Blocks.DETECTOR_RAIL || b == Blocks.ACTIVATOR_RAIL
+                || b == Blocks.COMPOSTER;
     }
 
     private static boolean isRelevantBlock(BlockState state) {
-        if (isFarmBlock(state)) return true;
+        if (isFarmCueBlock(state)) return true;
         Block b = state.getBlock();
-        return b == Blocks.COMPOSTER || b == Blocks.REDSTONE_WIRE || b == Blocks.REPEATER
-                || b == Blocks.COMPARATOR || b == Blocks.OBSERVER || b == Blocks.PISTON
-                || b == Blocks.STICKY_PISTON || b == Blocks.REDSTONE_TORCH || b == Blocks.REDSTONE_WALL_TORCH
-                || b == Blocks.REDSTONE_BLOCK || b == Blocks.TARGET || b == Blocks.LEVER
-                || b == Blocks.STONE_BUTTON || b == Blocks.OAK_BUTTON || b == Blocks.NOTE_BLOCK
-                || b == Blocks.REDSTONE_LAMP || b == Blocks.LECTERN || b == Blocks.TRIPWIRE_HOOK
-                || b == Blocks.RAIL || b == Blocks.COBWEB || b == Blocks.OAK_FENCE || b == Blocks.DARK_OAK_FENCE;
+        return b == Blocks.WATER || b == Blocks.PACKED_ICE || b == Blocks.BLUE_ICE
+                || b == Blocks.REDSTONE_WIRE || b == Blocks.REPEATER || b == Blocks.COMPARATOR
+                || b == Blocks.REDSTONE_TORCH || b == Blocks.REDSTONE_WALL_TORCH
+                || b == Blocks.REDSTONE_BLOCK || b == Blocks.TARGET
+                || b == Blocks.LEVER || b == Blocks.LECTERN || b instanceof ButtonBlock
+                || b == Blocks.RAIL || b == Blocks.COBWEB
+                || b == Blocks.OAK_FENCE || b == Blocks.DARK_OAK_FENCE;
     }
 
     private static long computeBeHash(WorldChunk chunk) {
@@ -824,10 +1363,13 @@ public final class DeepScanModule extends Module implements HudOverlay {
     private static double alignmentRatio(long[] pts, int maxDist, boolean sameY) {
         int n = Math.min(pts.length, 320);
         if (n < 3) return 0.0;
+        int stride = Math.max(1, pts.length / n);
         int aligned = 0;
-        for (int i = 0; i < n; i++) {
+        int tested = 0;
+        for (int i = 0; i < pts.length && tested < n; i += stride) {
+            tested++;
             int xi = unpackX(pts[i]), yi = unpackY(pts[i]), zi = unpackZ(pts[i]);
-            for (int j = 0; j < n; j++) {
+            for (int j = 0; j < pts.length; j += stride) {
                 if (i == j) continue;
                 int xj = unpackX(pts[j]), yj = unpackY(pts[j]), zj = unpackZ(pts[j]);
                 if (sameY && Math.abs(yi - yj) > 1) continue;
@@ -838,7 +1380,7 @@ public final class DeepScanModule extends Module implements HudOverlay {
                 }
             }
         }
-        return aligned / (double) n;
+        return tested > 0 ? aligned / (double) tested : 0.0;
     }
 
     private static List<int[]> clusterStations(long[] pts, int radius) {
@@ -879,24 +1421,6 @@ public final class DeepScanModule extends Module implements HudOverlay {
         return best / (double) stations.size();
     }
 
-    private static Bounds boundsOf(long[] pts) {
-        if (pts.length == 0) return null;
-        int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
-        int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
-        double sumY = 0.0;
-        for (long p : pts) {
-            int x = unpackX(p), y = unpackY(p), z = unpackZ(p);
-            sumY += y;
-            if (x < minX) minX = x;
-            if (y < minY) minY = y;
-            if (z < minZ) minZ = z;
-            if (x > maxX) maxX = x;
-            if (y > maxY) maxY = y;
-            if (z > maxZ) maxZ = z;
-        }
-        return new Bounds(minX, minY, minZ, maxX, maxY, maxZ, sumY / pts.length);
-    }
-
     private void ensureWorker() {
         if (worker == null || worker.isShutdown()) {
             worker = Executors.newSingleThreadExecutor(r -> {
@@ -913,10 +1437,6 @@ public final class DeepScanModule extends Module implements HudOverlay {
             worker = null;
         }
         pendingTasks.set(0);
-    }
-
-    private static void addIfNotNull(List<Candidate> list, Candidate c) {
-        if (c != null) list.add(c);
     }
 
     private static long chunkKey(int cx, int cz) {
@@ -941,6 +1461,14 @@ public final class DeepScanModule extends Module implements HudOverlay {
 
     private static int unpackY(long p) {
         return (int) ((p << 52) >> 52);
+    }
+
+    private static float clamp01(float v) {
+        return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    }
+
+    private static float clampFloat(float v, float lo, float hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
     }
 
     private static double clamp(double v, double lo, double hi) {
@@ -969,20 +1497,46 @@ public final class DeepScanModule extends Module implements HudOverlay {
     }
 
     private static final class Agg {
-        int chests, copperChests, barrels, shulkers, shelves, hoppers;
-        int farmland, crops, waterBlocks, caneBamboo, melonPumpkin, stems, composters;
+        int chests, copperChests, barrels, shulkers, shelves, hoppers, smelters;
+        int farmland, crops, caneBamboo, melonPumpkin, stems, kelp, cactus, miscPlants;
+        int waterBlocks, iceBlocks, composters;
         int dispensers, droppers, controls;
         int redstoneDust, repeaters, comparators, observers, pistons, stickyPistons, crafters, redstoneMisc;
-        boolean dungeonLike, mineshaftLike, trialLike;
+        int normalRails, poweredRails, cobwebs, fences;
+        boolean hasSpawner, hasTrialMarker;
+        BoundsAcc contBounds = new BoundsAcc();
+        BoundsAcc farmBounds = new BoundsAcc();
+        BoundsAcc stationBounds = new BoundsAcc();
         long[] chestPts, containerPts, farmPts, stationPts, controlPts, redstonePts;
 
         int totalContainers() {
             return chests + copperChests + barrels + shulkers + shelves;
         }
 
+        int totalFarmPlants() {
+            return farmland + crops + caneBamboo + melonPumpkin + stems + kelp + cactus + miscPlants;
+        }
+
+        int totalAutomation() {
+            return pistons + stickyPistons + observers;
+        }
+
         int totalRedstoneLogic() {
             return redstoneDust + repeaters + comparators + observers
                     + pistons + stickyPistons + crafters + redstoneMisc;
+        }
+
+        boolean dungeonLike() {
+            return hasSpawner && totalContainers() <= 4 && shulkers == 0 && hoppers == 0;
+        }
+
+        boolean mineshaftLike() {
+            return normalRails >= 3 && (cobwebs >= 1 || fences >= 4)
+                    && poweredRails == 0 && shulkers == 0 && hoppers <= 1 && totalFarmPlants() < 6;
+        }
+
+        boolean trialLike() {
+            return hasTrialMarker && shulkers == 0 && hoppers <= 2;
         }
 
         static Agg from(List<ChunkSnap> list) {
@@ -996,12 +1550,17 @@ public final class DeepScanModule extends Module implements HudOverlay {
                 a.shulkers += s.shulkers();
                 a.shelves += s.shelves();
                 a.hoppers += s.hoppers();
+                a.smelters += s.smelters();
                 a.farmland += s.farmland();
                 a.crops += s.crops();
-                a.waterBlocks += s.waterBlocks();
                 a.caneBamboo += s.caneBamboo();
                 a.melonPumpkin += s.melonPumpkin();
                 a.stems += s.stems();
+                a.kelp += s.kelp();
+                a.cactus += s.cactus();
+                a.miscPlants += s.miscPlants();
+                a.waterBlocks += s.waterBlocks();
+                a.iceBlocks += s.iceBlocks();
                 a.composters += s.composters();
                 a.dispensers += s.dispensers();
                 a.droppers += s.droppers();
@@ -1014,9 +1573,15 @@ public final class DeepScanModule extends Module implements HudOverlay {
                 a.stickyPistons += s.stickyPistons();
                 a.crafters += s.crafters();
                 a.redstoneMisc += s.redstoneMisc();
-                if (s.dungeonLike()) a.dungeonLike = true;
-                if (s.mineshaftLike()) a.mineshaftLike = true;
-                if (s.trialLike()) a.trialLike = true;
+                a.normalRails += s.normalRails();
+                a.poweredRails += s.poweredRails();
+                a.cobwebs += s.cobwebs();
+                a.fences += s.fences();
+                if (s.hasSpawner()) a.hasSpawner = true;
+                if (s.hasTrialMarker()) a.hasTrialMarker = true;
+                a.contBounds.merge(s.contBounds());
+                a.farmBounds.merge(s.farmBounds());
+                a.stationBounds.merge(s.stationBounds());
                 ch.add(s.chestPts());
                 co.add(s.containerPts());
                 fa.add(s.farmPts());
