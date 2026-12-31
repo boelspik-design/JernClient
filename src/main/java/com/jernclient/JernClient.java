@@ -7,6 +7,7 @@ import com.jernclient.core.ModuleManager;
 import com.jernclient.hud.HudModule;
 import com.jernclient.input.KeybindManager;
 import com.jernclient.module.CrosshairModule;
+import com.jernclient.module.DeepScanModule;
 import com.jernclient.module.FreecamModule;
 import com.jernclient.notify.NotificationManager;
 import com.jernclient.perf.PerfMonitor;
@@ -57,6 +58,7 @@ public final class JernClient implements ClientModInitializer {
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
             ConfigManager.saveAll();
             BaseFinder.shutdown();
+            DeepScanModule.shutdownAndSave();
         });
 
         HudElementRegistry.attachElementAfter(
