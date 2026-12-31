@@ -49,9 +49,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * DeepScan v2: accurate underground FARM / STASH / GAMBLE classifier
- * with single-winner arbitration, full cross-type box merging, and
- * upgraded tactical 3D visuals + glassmorphic non-overlapping cards.
+ * DeepScan v3: separates natural ocean kelp from real underground/automated
+ * kelp farms using roof detection + mandatory farm-hardware gates, while
+ * keeping STASH/GAMBLE arbitration safe underneath oceans.
  */
 public final class DeepScanModule extends Module implements HudOverlay {
     public static volatile DeepScanModule instance;
@@ -67,6 +67,9 @@ public final class DeepScanModule extends Module implements HudOverlay {
     private static final int MAX_SAMPLES_PER_CHUNK = 240;
     private static final int MAX_COMBINED_SAMPLES = 1080;
     private static final int MAX_PENDING_TASKS = 3;
+    private static final int MAX_ROOF_CHECK_DIST = 32;
+    private static final int UNSET_COL_Y = Integer.MIN_VALUE;
+    private static final int NO_ROOF_Y = Integer.MIN_VALUE + 1;
     private static final float NEAR_W = 0.05f;
     private static final int[][] SCAN_ORDER;
 
@@ -127,7 +130,7 @@ public final class DeepScanModule extends Module implements HudOverlay {
             int chests, int copperChests, int barrels, int shulkers, int shelves,
             int hoppers, int smelters,
             int farmland, int crops, int caneBamboo, int melonPumpkin, int stems,
-            int kelp, int cactus, int miscPlants,
+            int roofedKelp, int openKelp, int seagrass, int cactus, int miscPlants,
             int waterBlocks, int iceBlocks, int composters,
             int dispensers, int droppers, int controls,
             int redstoneDust, int repeaters, int comparators, int observers,
@@ -140,19 +143,6 @@ public final class DeepScanModule extends Module implements HudOverlay {
     ) {
         int totalContainers() {
             return chests + copperChests + barrels + shulkers + shelves;
-        }
-
-        int totalFarmPlants() {
-            return farmland + crops + caneBamboo + melonPumpkin + stems + kelp + cactus + miscPlants;
-        }
-
-        int totalAutomation() {
-            return pistons + stickyPistons + observers;
-        }
-
-        int totalRedstoneLogic() {
-            return redstoneDust + repeaters + comparators + observers
-                    + pistons + stickyPistons + crafters + redstoneMisc;
         }
     }
 
@@ -416,7 +406,6 @@ public final class DeepScanModule extends Module implements HudOverlay {
             }
             Agg agg = Agg.from(hood);
 
-            // Evaluate all three, then pick ONE winning classification per cluster.
             Candidate farmCand = checkFarm(dim, agg, maxY, minFarm);
             Candidate stashCand = checkStash(dim, agg, maxY, minCont, farmCand != null);
             Candidate gambleCand = checkGamble(dim, agg, maxY, farmCand != null);
@@ -454,8 +443,7 @@ public final class DeepScanModule extends Module implements HudOverlay {
             boolean allowFarm, boolean allowStash, boolean allowGamble
     ) {
         if (farm != null && farm.baseConfidence() >= 58.0) {
-            // Only let STASH override if it's clearly a huge standalone shulker vault.
-            boolean trueShulkerVault = stash != null && agg.shulkers >= 12 && agg.totalFarmPlants() < 20;
+            boolean trueShulkerVault = stash != null && agg.shulkers >= 12 && agg.effectiveFarmPlants() < 20;
             if (!trueShulkerVault) {
                 return allowFarm ? farm : null;
             }
@@ -474,31 +462,38 @@ public final class DeepScanModule extends Module implements HudOverlay {
     }
 
     /**
-     * Catches classic crop farms, kelp/cactus/moss/berry/mushroom farms,
-     * AND large redstone-automated farms (pistons/observers/rails/smelters/crafters).
+     * Detects crop/melon/cane/bamboo farms, roofed underground kelp farms
+     * (with real farm hardware), and automated redstone farms — while rejecting
+     * natural ocean kelp and wild cave dripstone/moss/mushrooms.
      */
     private static Candidate checkFarm(String dim, Agg agg, double maxY, int minFarmBlocks) {
-        int plants = agg.totalFarmPlants();
         int auto = agg.totalAutomation();
         int coreFarm = agg.farmland + agg.crops;
         int melonTotal = agg.melonPumpkin + agg.stems;
+        int nonKelpWildProof = agg.coreNonKelpPlants();
+        boolean hasHardware = agg.hasFarmHardware();
+        boolean kelpFarmScale = agg.hasKelpFarm();
+        int effectiveKelp = agg.effectiveKelp();
+
+        boolean miscPlantScale = agg.miscPlants >= 22 && hasHardware;
+        boolean cactusScale = agg.cactus >= 18 && (hasHardware || agg.hoppers >= 1);
 
         boolean plantScale = coreFarm >= minFarmBlocks
                 || agg.caneBamboo >= 22
                 || melonTotal >= 14
-                || agg.kelp >= 24
-                || agg.cactus >= 18
-                || agg.miscPlants >= 22
-                || plants >= Math.max(minFarmBlocks, 34);
+                || cactusScale
+                || miscPlantScale
+                || nonKelpWildProof >= Math.max(minFarmBlocks, 34);
 
         boolean autoScale = auto >= 14 && (agg.hoppers >= 4 || agg.poweredRails >= 5
-                || agg.waterBlocks >= 8 || agg.dispensers + agg.droppers >= 4
-                || agg.crafters >= 2 || plants >= 6 || agg.smelters >= 6);
+                || agg.waterBlocks >= 8 || (agg.dispensers + agg.droppers) >= 4
+                || agg.crafters >= 2 || nonKelpWildProof >= 6 || effectiveKelp >= 6 || agg.smelters >= 6);
 
         boolean megaCollectionFarm = agg.hoppers >= 18 && (agg.smelters >= 8
-                || agg.poweredRails >= 6 || agg.crafters >= 3 || agg.iceBlocks >= 10 || plants >= 10);
+                || agg.poweredRails >= 6 || agg.crafters >= 3 || agg.iceBlocks >= 10
+                || nonKelpWildProof >= 10 || effectiveKelp >= 10);
 
-        if (!plantScale && !autoScale && !megaCollectionFarm) {
+        if (!plantScale && !kelpFarmScale && !autoScale && !megaCollectionFarm) {
             return null;
         }
 
@@ -506,23 +501,25 @@ public final class DeepScanModule extends Module implements HudOverlay {
         if (!b.valid() || b.avgY() > maxY) return null;
 
         double align = alignmentRatio(agg.farmPts, 6, true);
-        if (!autoScale && !megaCollectionFarm && align < 0.30 && agg.hoppers < 2 && agg.waterBlocks < 4) {
-            return null; // ignore wild scattered pumpkins/reeds
+        if (!autoScale && !megaCollectionFarm && !kelpFarmScale && align < 0.30 && agg.hoppers < 2 && agg.waterBlocks < 4) {
+            return null;
         }
 
+        int miscForScore = hasHardware ? agg.miscPlants : 0;
         double score = 0.0;
         score += Math.min(34.0,
                 agg.farmland * 0.38 + agg.crops * 0.36 + agg.caneBamboo * 0.78
-                        + melonTotal * 1.40 + agg.kelp * 0.65 + agg.cactus * 0.80 + agg.miscPlants * 0.65);
-        score += Math.min(30.0,
-                auto * 1.10 + agg.poweredRails * 1.6 + agg.smelters * 1.3 + agg.crafters * 2.5);
+                        + melonTotal * 1.40 + effectiveKelp * 0.72 + agg.cactus * 0.80 + miscForScore * 0.65);
+        score += Math.min(32.0,
+                auto * 1.15 + agg.poweredRails * 1.6 + agg.smelters * 1.45 + agg.crafters * 2.5);
+        // Water capped tightly so oceans never inflate confidence.
         score += Math.min(18.0,
-                agg.waterBlocks * 0.55 + agg.hoppers * 1.10 + agg.composters * 1.8 + agg.iceBlocks * 0.8);
+                Math.min(8.0, agg.waterBlocks * 0.08) + agg.hoppers * 1.25 + agg.composters * 1.8 + agg.iceBlocks * 0.8);
         if (align >= 0.40) score += Math.min(16.0, align * 18.0);
         if (b.avgY() < 52.0) score += 8.0;
 
         String arch;
-        if (agg.kelp >= 20 || (agg.smelters >= 10 && agg.waterBlocks >= 8)) {
+        if (kelpFarmScale || (agg.smelters >= 10 && agg.waterBlocks >= 8 && agg.roofedKelp >= 6)) {
             arch = "KELP FARM";
         } else if (melonTotal >= 14) {
             arch = "MELON/PUMP";
@@ -538,15 +535,22 @@ public final class DeepScanModule extends Module implements HudOverlay {
 
         int doublePairs = countDoubleChests(agg.chestPts);
         double[] feat = buildFeatures(agg, doublePairs, 0.0, align, b.avgY());
-        String summary = auto > 0
-                ? auto + " auto · " + agg.hoppers + " hop · " + (plants > 0 ? plants + " crops" : agg.smelters + " smelt")
-                : plants + " crops · " + agg.waterBlocks + " water · " + agg.hoppers + " hop";
+        String summary;
+        if ("KELP FARM".equals(arch)) {
+            summary = auto + " auto · " + agg.hoppers + " hop · " + effectiveKelp + " kelp"
+                    + (agg.smelters > 0 ? " · " + agg.smelters + " smelt" : "");
+        } else if (auto > 0) {
+            summary = auto + " auto · " + agg.hoppers + " hop · "
+                    + (nonKelpWildProof > 0 ? nonKelpWildProof + " crops" : agg.smelters + " smelt");
+        } else {
+            summary = nonKelpWildProof + " crops · " + Math.min(agg.waterBlocks, 999) + " water · " + agg.hoppers + " hop";
+        }
 
         return new Candidate(dim, BaseType.FARM, arch, clamp(score, 0.0, 100.0),
                 b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ, summary, feat);
     }
 
-    /** Hard-gated STASH detector: skips single chests, dungeons, AND farm collection rooms. */
+    /** Hard-gated STASH detector: ignores dungeons, farm rooms, yet still finds stashes under oceans. */
     private static Candidate checkStash(String dim, Agg agg, double maxY, int minContainers, boolean farmPresent) {
         int totalCont = agg.totalContainers();
         if (totalCont < minContainers && !(agg.shulkers >= 3 && totalCont >= 6)) {
@@ -555,10 +559,9 @@ public final class DeepScanModule extends Module implements HudOverlay {
         BoundsAcc b = agg.contBounds;
         if (!b.valid() || b.avgY() > maxY) return null;
 
-        int plants = agg.totalFarmPlants();
+        int plants = agg.effectiveFarmPlants();
         int auto = agg.totalAutomation();
 
-        // Heavy farm/automation collection walls with few/no shulkers are NOT stashes.
         if (agg.shulkers < 4 && (plants >= 14 || auto >= 12 || agg.poweredRails >= 6 || agg.smelters >= 8)) {
             return null;
         }
@@ -577,7 +580,6 @@ public final class DeepScanModule extends Module implements HudOverlay {
         if (align >= 0.40) score += Math.min(16.0, align * 18.0);
         if (b.avgY() < 52.0) score += 6.0;
 
-        // Penalize farm/redstone automation bleed
         if (auto >= 6) score -= Math.min(28.0, auto * 1.8);
         if (plants >= 8) score -= Math.min(24.0, plants * 1.1);
         if (agg.dungeonLike()) score -= 28.0;
@@ -595,13 +597,10 @@ public final class DeepScanModule extends Module implements HudOverlay {
                 b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ, summary, feat);
     }
 
-    /**
-     * Hard-gated GAMBLE detector: ONLY real player controls (buttons/levers/lecterns)
-     * paired with dispenser/dropper bays — strictly rejects automated farms!
-     */
+    /** Hard-gated GAMBLE detector: requires real controls near dispenser/dropper bays. */
     private static Candidate checkGamble(String dim, Agg agg, double maxY, boolean farmPresent) {
         if (farmPresent) return null;
-        if (agg.totalFarmPlants() >= 10) return null;
+        if (agg.effectiveFarmPlants() >= 10) return null;
         if (agg.pistons + agg.stickyPistons >= 10) return null;
         if (agg.observers >= 12) return null;
         if (agg.poweredRails >= 6) return null;
@@ -617,7 +616,6 @@ public final class DeepScanModule extends Module implements HudOverlay {
         List<int[]> stations = clusterStations(agg.stationPts, 3);
         int paired = 0;
         for (int[] st : stations) {
-            // Require an actual button/lever/lectern right near the station!
             if (hasNearby(agg.controlPts, st[0], st[1], st[2], 4)) {
                 paired++;
             }
@@ -652,9 +650,10 @@ public final class DeepScanModule extends Module implements HudOverlay {
         f[DeepScanBrain.F_BARREL_SHELF] = clamp((agg.barrels + agg.copperChests + agg.shelves) / 28.0, 0.0, 1.0);
         f[DeepScanBrain.F_HOPPER] = clamp(agg.hoppers / 24.0, 0.0, 1.0);
         f[DeepScanBrain.F_STORAGE_ALIGN] = clamp(storAlign, 0.0, 1.0);
-        f[DeepScanBrain.F_FARM_PLANT] = clamp(agg.totalFarmPlants() / 120.0, 0.0, 1.0);
+        f[DeepScanBrain.F_FARM_PLANT] = clamp(agg.effectiveFarmPlants() / 120.0, 0.0, 1.0);
         f[DeepScanBrain.F_FARM_AUTO] = clamp((agg.totalAutomation() * 1.2 + agg.poweredRails * 1.5
-                + agg.smelters * 1.4 + agg.crafters * 2.0 + agg.waterBlocks * 0.35 + agg.iceBlocks * 0.8) / 70.0, 0.0, 1.0);
+                + agg.smelters * 1.4 + agg.crafters * 2.0
+                + Math.min(40, agg.waterBlocks) * 0.25 + agg.iceBlocks * 0.8) / 70.0, 0.0, 1.0);
         f[DeepScanBrain.F_FARM_ALIGN] = clamp(farmAlign, 0.0, 1.0);
         f[DeepScanBrain.F_DISP_DROP] = clamp((agg.dispensers + agg.droppers) / 14.0, 0.0, 1.0);
         f[DeepScanBrain.F_CONTROLS] = clamp(agg.controls / 14.0, 0.0, 1.0);
@@ -719,7 +718,6 @@ public final class DeepScanModule extends Module implements HudOverlay {
             double dist = Math.sqrt((cx - camX) * (cx - camX) + (cy - camY) * (cy - camY) + (cz - camZ) * (cz - camZ));
             if (dist > maxDist) continue;
 
-            // Smooth distance fade at far edge of marker range
             float distFade = dist > maxDist * 0.78
                     ? clamp01((float) ((maxDist - dist) / (maxDist * 0.22)))
                     : 1.0f;
@@ -732,13 +730,9 @@ public final class DeepScanModule extends Module implements HudOverlay {
             double x0 = f.minX(), y0 = f.minY(), z0 = f.minZ();
             double x1 = f.maxX() + 1.0, y1 = f.maxY() + 1.0, z1 = f.maxZ() + 1.0;
 
-            // 1. Subtle depth-shaded structural frame
             drawDepthWireBox(ctx, sw, sh, x0, y0, z0, x1, y1, z1, camX, camY, camZ, dist, baseRgb, alpha);
-
-            // 2. Ground footprint corner ticks (subtle anchor)
             drawGroundFrame(ctx, sw, sh, x0, y0, z0, x1, z1, baseRgb, alpha * 0.45f);
 
-            // 3. Sleek animated horizontal scanner ring
             if (useSweep && (y1 - y0) >= 1.5) {
                 double phase = ((timeSec * 0.28) + (f.id().hashCode() & 0xFF) * 0.01) % 1.0;
                 double wave = 0.5 - 0.5 * Math.cos(phase * Math.PI * 2.0);
@@ -753,21 +747,17 @@ public final class DeepScanModule extends Module implements HudOverlay {
                 drawHorizLoop(ctx, sw, sh, x0, sy, z0, x1, z1, accentRgb, alpha * (0.20f + 0.50f * edgeFade), 1.3f);
             }
 
-            // 4. Tactical 3D L-corner brackets with soft glow + white-hot core
             if (useBrackets) {
                 drawCornerBrackets(ctx, sw, sh, x0, y0, z0, x1, y1, z1, baseRgb, accentRgb, white, alpha);
             }
 
-            // 5. Beacon pillar + floating diamond reticle above center
             double anchorY = y1 + (useBeam ? Math.min(7.5, Math.max(3.0, dist * 0.04)) : 1.4);
             if (useBeam) {
                 drawBeacon(ctx, sw, sh, cx, y1, anchorY, cz, baseRgb, accentRgb, white, alpha, timeSec);
             }
 
-            // Project anchor point for diamond + leader line + badge
             WorldProjection.toClip(cx, anchorY, cz, proj);
             if (proj.w < NEAR_W) {
-                // Fallback to box center if top anchor sits behind camera
                 WorldProjection.toClip(cx, cy, cz, proj);
             }
             if (proj.w >= NEAR_W) {
@@ -792,7 +782,6 @@ public final class DeepScanModule extends Module implements HudOverlay {
             }
         }
 
-        // 6. De-overlap badge cards vertically so labels NEVER collide
         if (mc.textRenderer != null && !cards.isEmpty()) {
             cards.sort(Comparator.comparingDouble(LabelCard::dist));
             List<LabelCard> placed = resolveOverlaps(cards, sh);
@@ -830,7 +819,6 @@ public final class DeepScanModule extends Module implements HudOverlay {
     ) {
         double y = y0 + 0.04;
         int col = Theme.alpha(baseRgb, alpha * 0.55f);
-        // Subtle dashed inner perimeter ticks at base floor
         double dx = (x1 - x0) * 0.14;
         double dz = (z1 - z0) * 0.14;
         drawSimpleSeg(ctx, sw, sh, x0 + dx, y, z0, x1 - dx, y, z0, col, 1.0f);
@@ -897,7 +885,6 @@ public final class DeepScanModule extends Module implements HudOverlay {
                 Theme.alpha(accentRgb, alpha * 0.85f * (float) pulse),
                 Theme.alpha(white, alpha * 0.50f * (float) pulse), 1.4f);
 
-        // Ground-top cross tick
         double r = 1.1;
         int ringCol = Theme.alpha(accentRgb, alpha * 0.55f);
         drawSimpleSeg(ctx, sw, sh, cx - r, yStart + 0.05, cz, cx + r, yStart + 0.05, cz, ringCol, 1.0f);
@@ -984,7 +971,6 @@ public final class DeepScanModule extends Module implements HudOverlay {
     private static void drawGlassCard(DrawContext ctx, TextRenderer tr, LabelCard c, float alpha) {
         int x0 = c.x0(), y0 = c.y0(), w = c.w(), h = c.h();
 
-        // Crisp subtle leader line connecting diamond reticle to card edge
         float cardAttachX = clampFloat(c.anchorX(), x0 + 10, x0 + w - 10);
         float cardAttachY = c.anchorY() >= y0 + h ? y0 + h : y0;
         if (Math.hypot(cardAttachX - c.anchorX(), cardAttachY - c.anchorY()) > 4.0) {
@@ -994,42 +980,34 @@ public final class DeepScanModule extends Module implements HudOverlay {
                     Theme.alpha(c.accentRgb(), alpha * 0.72f), 1.0f);
         }
 
-        // Outer soft neon shadow halo
         int halo = Theme.alpha(c.baseRgb(), alpha * 0.14f);
         ctx.fill(x0 - 1, y0 + 1, x0 + w + 1, y0 + h - 1, halo);
         ctx.fill(x0 + 1, y0 - 1, x0 + w - 1, y0 + h + 1, halo);
 
-        // Obsidian glass body (1px chamfered rounded corners)
         int bg = Theme.alpha(0xFF0A0E17, Math.min(0.88f, alpha * 0.94f));
         ctx.fill(x0 + 1, y0, x0 + w - 1, y0 + h, bg);
         ctx.fill(x0, y0 + 1, x0 + w, y0 + h - 1, bg);
 
-        // Top specular sheen
         ctx.fill(x0 + 2, y0 + 1, x0 + w - 2, y0 + 2, Theme.alpha(0xFFFFFFFF, alpha * 0.11f));
 
-        // 1px tinted hairline border
         int border = Theme.alpha(c.baseRgb(), alpha * 0.42f);
         ctx.fill(x0 + 2, y0, x0 + w - 2, y0 + 1, border);
         ctx.fill(x0 + 2, y0 + h - 1, x0 + w - 2, y0 + h, border);
         ctx.fill(x0, y0 + 2, x0 + 1, y0 + h - 2, border);
         ctx.fill(x0 + w - 1, y0 + 2, x0 + w, y0 + h - 2, border);
 
-        // Glowing left accent strip
         ctx.fill(x0 + 1, y0 + 2, x0 + 3, y0 + h - 2, Theme.alpha(c.accentRgb(), alpha * 0.95f));
 
-        // Status pip + header archetype
         int textX = x0 + 7;
         ctx.fill(textX, y0 + 6, textX + 4, y0 + 10, Theme.alpha(c.accentRgb(), alpha));
         ctx.drawTextWithShadow(tr, c.archetype(), textX + 7, y0 + 4, Theme.alpha(0xFFF8FAFC, alpha));
 
-        // Inline confidence pill on the right
         int confW = tr.getWidth(c.confText()) + 6;
         int pillX = x0 + w - confW - 5;
         ctx.fill(pillX, y0 + 3, pillX + confW, y0 + 13, Theme.alpha(c.baseRgb(), alpha * 0.28f));
         ctx.fill(pillX, y0 + 3, pillX + confW, y0 + 4, Theme.alpha(c.accentRgb(), alpha * 0.55f));
         ctx.drawTextWithShadow(tr, c.confText(), pillX + 3, y0 + 4, Theme.alpha(c.accentRgb(), alpha));
 
-        // Thin confidence bar
         int barX = textX;
         int barW = w - 12;
         int barY = y0 + 15;
@@ -1038,12 +1016,10 @@ public final class DeepScanModule extends Module implements HudOverlay {
         ctx.fill(barX, barY, barX + fillW, barY + 2, Theme.alpha(c.baseRgb(), alpha * 0.92f));
         ctx.fill(barX + Math.max(0, fillW - 3), barY, barX + fillW, barY + 2, Theme.alpha(c.accentRgb(), alpha));
 
-        // Coords + distance
         ctx.drawTextWithShadow(tr, c.coordsLine(), textX, y0 + 20, Theme.alpha(0xFFE2E8F0, alpha));
         int dw = tr.getWidth(c.distText());
         ctx.drawTextWithShadow(tr, c.distText(), x0 + w - dw - 5, y0 + 20, Theme.alpha(c.accentRgb(), alpha * 0.95f));
 
-        // Summary line
         if (!c.detailLine().isEmpty()) {
             ctx.drawTextWithShadow(tr, c.detailLine(), textX, y0 + 30, Theme.alpha(0xFF94A3B8, alpha * 0.95f));
         }
@@ -1087,7 +1063,7 @@ public final class DeepScanModule extends Module implements HudOverlay {
         int chests = 0, copperChests = 0, barrels = 0, shulkers = 0, shelves = 0;
         int hoppers = 0, smelters = 0;
         int farmland = 0, crops = 0, caneBamboo = 0, melonPumpkin = 0, stems = 0;
-        int kelp = 0, cactus = 0, miscPlants = 0;
+        int roofedKelp = 0, openKelp = 0, seagrass = 0, cactus = 0, miscPlants = 0;
         int waterBlocks = 0, iceBlocks = 0, composters = 0;
         int dispensers = 0, droppers = 0, controls = 0;
         int redstoneDust = 0, repeaters = 0, comparators = 0, observers = 0;
@@ -1157,6 +1133,9 @@ public final class DeepScanModule extends Module implements HudOverlay {
             }
         }
 
+        int[] colRoofY = new int[256];
+        Arrays.fill(colRoofY, UNSET_COL_Y);
+
         ChunkSection[] sections = chunk.getSectionArray();
         int bottomY = chunk.getBottomY();
         for (int i = 0; i < sections.length; i++) {
@@ -1176,6 +1155,10 @@ public final class DeepScanModule extends Module implements HudOverlay {
                         Block b = sec.getBlockState(lx, ly, lz).getBlock();
                         if (b == Blocks.WATER) {
                             if (secHasFarmCue) waterBlocks++;
+                            continue;
+                        }
+                        if (b == Blocks.SEAGRASS || b == Blocks.TALL_SEAGRASS) {
+                            seagrass++;
                             continue;
                         }
                         long p = packPos(wx, wy, wz);
@@ -1204,9 +1187,19 @@ public final class DeepScanModule extends Module implements HudOverlay {
                             farmBounds.add(wx, wy, wz);
                             farmBuf.add(p);
                         } else if (b == Blocks.KELP || b == Blocks.KELP_PLANT) {
-                            kelp++;
-                            farmBounds.add(wx, wy, wz);
-                            farmBuf.add(p);
+                            int cIdx = (lx << 4) | lz;
+                            int roofY = colRoofY[cIdx];
+                            if (roofY == UNSET_COL_Y || (roofY != NO_ROOF_Y && roofY <= wy)) {
+                                roofY = findRoofAbove(sections, bottomY, lx, wy, lz, MAX_ROOF_CHECK_DIST);
+                                colRoofY[cIdx] = roofY;
+                            }
+                            if (roofY > wy && (roofY - wy) <= MAX_ROOF_CHECK_DIST) {
+                                roofedKelp++;
+                                farmBounds.add(wx, wy, wz);
+                                farmBuf.add(p);
+                            } else {
+                                openKelp++;
+                            }
                         } else if (b == Blocks.CACTUS) {
                             cactus++;
                             farmBounds.add(wx, wy, wz);
@@ -1219,8 +1212,6 @@ public final class DeepScanModule extends Module implements HudOverlay {
                                 || b == Blocks.BROWN_MUSHROOM || b == Blocks.CRIMSON_FUNGUS
                                 || b == Blocks.WARPED_FUNGUS) {
                             miscPlants++;
-                            farmBounds.add(wx, wy, wz);
-                            farmBuf.add(p);
                         } else if (b == Blocks.PACKED_ICE || b == Blocks.BLUE_ICE) {
                             iceBlocks++;
                             if (secHasFarmCue) farmBounds.add(wx, wy, wz);
@@ -1256,7 +1247,6 @@ public final class DeepScanModule extends Module implements HudOverlay {
                             redstoneMisc++;
                             redBuf.add(p);
                         } else if (b == Blocks.LEVER || b == Blocks.LECTERN || b instanceof ButtonBlock) {
-                            // ONLY real interactive controls — NOT note blocks, lamps, or tripwire hooks!
                             controls++;
                             ctrlBuf.add(p);
                         } else if (b == Blocks.POWERED_RAIL || b == Blocks.DETECTOR_RAIL || b == Blocks.ACTIVATOR_RAIL) {
@@ -1275,8 +1265,10 @@ public final class DeepScanModule extends Module implements HudOverlay {
             }
         }
 
-        // Only fold collection hoppers/chests into a farm box when this chunk clearly contains farm tech.
-        if (farmland + crops + caneBamboo + melonPumpkin + stems + kelp + cactus + miscPlants >= 4
+        // Only fold collection chests into farmBounds when real crops or farm hardware sit in this chunk.
+        int chunkTech = pistons + stickyPistons + observers + hoppers + smelters + crafters + dispensers + droppers + poweredRails;
+        if (farmland + crops + caneBamboo + melonPumpkin + stems + cactus >= 4
+                || (roofedKelp >= 4 && chunkTech >= 2)
                 || pistons + stickyPistons + observers >= 3
                 || poweredRails >= 2
                 || smelters >= 3) {
@@ -1284,7 +1276,7 @@ public final class DeepScanModule extends Module implements HudOverlay {
         }
 
         long hash = beHash;
-        hash = hash * 31L + farmland + (crops << 5) + (caneBamboo << 9) + (kelp << 13);
+        hash = hash * 31L + farmland + (crops << 5) + (caneBamboo << 9) + (roofedKelp << 13);
         hash = hash * 31L + redstoneDust + (repeaters << 4) + (comparators << 8) + (observers << 12);
         hash = hash * 31L + pistons + (stickyPistons << 4) + (dispensers << 8) + (droppers << 12);
         hash = hash * 31L + controls + (poweredRails << 6) + (melonPumpkin << 11) + (smelters << 15);
@@ -1292,7 +1284,8 @@ public final class DeepScanModule extends Module implements HudOverlay {
         return new ChunkSnap(
                 cp.x, cp.z, dim, hash, beHash,
                 chests, copperChests, barrels, shulkers, shelves, hoppers, smelters,
-                farmland, crops, caneBamboo, melonPumpkin, stems, kelp, cactus, miscPlants,
+                farmland, crops, caneBamboo, melonPumpkin, stems,
+                roofedKelp, openKelp, seagrass, cactus, miscPlants,
                 waterBlocks, iceBlocks, composters,
                 dispensers, droppers, controls,
                 redstoneDust, repeaters, comparators, observers,
@@ -1305,6 +1298,44 @@ public final class DeepScanModule extends Module implements HudOverlay {
         );
     }
 
+    /**
+     * Searches up to maxDist blocks above a kelp block for a solid ceiling.
+     * Air, water, kelp, seagrass, ice, bubble columns, and snow do NOT count as a roof.
+     */
+    private static int findRoofAbove(ChunkSection[] sections, int bottomY, int lx, int wy, int lz, int maxDist) {
+        int topCheckY = wy + maxDist;
+        int startSec = (wy + 1 - bottomY) >> 4;
+        int endSec = (topCheckY - bottomY) >> 4;
+        if (startSec < 0) startSec = 0;
+        if (endSec >= sections.length) endSec = sections.length - 1;
+
+        for (int si = startSec; si <= endSec; si++) {
+            ChunkSection sec = sections[si];
+            if (sec == null || sec.isEmpty()) continue;
+            int secY = bottomY + (si << 4);
+            int lyStart = Math.max(0, (wy + 1) - secY);
+            int lyEnd = Math.min(15, topCheckY - secY);
+            for (int ly = lyStart; ly <= lyEnd; ly++) {
+                Block b = sec.getBlockState(lx, ly, lz).getBlock();
+                if (!isOpenOceanOrSkyBlock(b)) {
+                    return secY + ly;
+                }
+            }
+        }
+        return NO_ROOF_Y;
+    }
+
+    private static boolean isOpenOceanOrSkyBlock(Block b) {
+        return b == Blocks.AIR || b == Blocks.CAVE_AIR || b == Blocks.VOID_AIR
+                || b == Blocks.WATER || b == Blocks.KELP || b == Blocks.KELP_PLANT
+                || b == Blocks.SEAGRASS || b == Blocks.TALL_SEAGRASS
+                || b == Blocks.SEA_PICKLE || b == Blocks.BUBBLE_COLUMN
+                || b == Blocks.LILY_PAD || b == Blocks.SNOW
+                || b == Blocks.ICE || b == Blocks.FROSTED_ICE
+                || b == Blocks.PACKED_ICE || b == Blocks.BLUE_ICE;
+    }
+
+    /** True farm cues (excludes wild ocean kelp and cave moss/dripstone/mushrooms). */
     private static boolean isFarmCueBlock(BlockState state) {
         Block b = state.getBlock();
         return b == Blocks.FARMLAND || b == Blocks.WHEAT || b == Blocks.CARROTS
@@ -1313,7 +1344,15 @@ public final class DeepScanModule extends Module implements HudOverlay {
                 || b == Blocks.SUGAR_CANE || b == Blocks.BAMBOO || b == Blocks.MELON
                 || b == Blocks.PUMPKIN || b == Blocks.MELON_STEM || b == Blocks.PUMPKIN_STEM
                 || b == Blocks.ATTACHED_MELON_STEM || b == Blocks.ATTACHED_PUMPKIN_STEM
-                || b == Blocks.KELP || b == Blocks.KELP_PLANT || b == Blocks.CACTUS
+                || b == Blocks.CACTUS || b == Blocks.COMPOSTER
+                || b == Blocks.PISTON || b == Blocks.STICKY_PISTON || b == Blocks.OBSERVER
+                || b == Blocks.POWERED_RAIL || b == Blocks.DETECTOR_RAIL || b == Blocks.ACTIVATOR_RAIL;
+    }
+
+    private static boolean isRelevantBlock(BlockState state) {
+        if (isFarmCueBlock(state)) return true;
+        Block b = state.getBlock();
+        return b == Blocks.KELP || b == Blocks.KELP_PLANT
                 || b == Blocks.SEA_PICKLE || b == Blocks.SWEET_BERRY_BUSH
                 || b == Blocks.CAVE_VINES || b == Blocks.CAVE_VINES_PLANT
                 || b == Blocks.COCOA || b == Blocks.MOSS_BLOCK
@@ -1321,15 +1360,7 @@ public final class DeepScanModule extends Module implements HudOverlay {
                 || b == Blocks.POINTED_DRIPSTONE || b == Blocks.RED_MUSHROOM
                 || b == Blocks.BROWN_MUSHROOM || b == Blocks.CRIMSON_FUNGUS
                 || b == Blocks.WARPED_FUNGUS
-                || b == Blocks.PISTON || b == Blocks.STICKY_PISTON || b == Blocks.OBSERVER
-                || b == Blocks.POWERED_RAIL || b == Blocks.DETECTOR_RAIL || b == Blocks.ACTIVATOR_RAIL
-                || b == Blocks.COMPOSTER;
-    }
-
-    private static boolean isRelevantBlock(BlockState state) {
-        if (isFarmCueBlock(state)) return true;
-        Block b = state.getBlock();
-        return b == Blocks.WATER || b == Blocks.PACKED_ICE || b == Blocks.BLUE_ICE
+                || b == Blocks.WATER || b == Blocks.PACKED_ICE || b == Blocks.BLUE_ICE
                 || b == Blocks.REDSTONE_WIRE || b == Blocks.REPEATER || b == Blocks.COMPARATOR
                 || b == Blocks.REDSTONE_TORCH || b == Blocks.REDSTONE_WALL_TORCH
                 || b == Blocks.REDSTONE_BLOCK || b == Blocks.TARGET
@@ -1498,7 +1529,8 @@ public final class DeepScanModule extends Module implements HudOverlay {
 
     private static final class Agg {
         int chests, copperChests, barrels, shulkers, shelves, hoppers, smelters;
-        int farmland, crops, caneBamboo, melonPumpkin, stems, kelp, cactus, miscPlants;
+        int farmland, crops, caneBamboo, melonPumpkin, stems;
+        int roofedKelp, openKelp, seagrass, cactus, miscPlants;
         int waterBlocks, iceBlocks, composters;
         int dispensers, droppers, controls;
         int redstoneDust, repeaters, comparators, observers, pistons, stickyPistons, crafters, redstoneMisc;
@@ -1513,12 +1545,55 @@ public final class DeepScanModule extends Module implements HudOverlay {
             return chests + copperChests + barrels + shulkers + shelves;
         }
 
-        int totalFarmPlants() {
-            return farmland + crops + caneBamboo + melonPumpkin + stems + kelp + cactus + miscPlants;
-        }
-
         int totalAutomation() {
             return pistons + stickyPistons + observers;
+        }
+
+        int totalFarmHardware() {
+            return totalAutomation() + hoppers + smelters + crafters
+                    + poweredRails + dispensers + droppers;
+        }
+
+        int totalFarmTech() {
+            return totalFarmHardware() + redstoneDust + repeaters + comparators;
+        }
+
+        boolean hasFarmHardware() {
+            return totalAutomation() >= 2
+                    || hoppers >= 2
+                    || smelters >= 2
+                    || crafters >= 1
+                    || (dispensers + droppers) >= 2
+                    || poweredRails >= 2;
+        }
+
+        boolean hasRoofedKelpFarm() {
+            return roofedKelp >= 12 && hasFarmHardware() && totalFarmTech() >= 4;
+        }
+
+        boolean hasOpenOceanKelpFarm() {
+            return openKelp >= 12
+                    && (totalAutomation() >= 8
+                            || (hoppers >= 6 && smelters >= 4)
+                            || crafters >= 2);
+        }
+
+        boolean hasKelpFarm() {
+            return hasRoofedKelpFarm() || hasOpenOceanKelpFarm();
+        }
+
+        int effectiveKelp() {
+            if (hasOpenOceanKelpFarm()) return roofedKelp + openKelp;
+            if (hasRoofedKelpFarm()) return roofedKelp;
+            return 0;
+        }
+
+        int coreNonKelpPlants() {
+            return farmland + crops + caneBamboo + melonPumpkin + stems + cactus;
+        }
+
+        int effectiveFarmPlants() {
+            return coreNonKelpPlants() + effectiveKelp() + (hasFarmHardware() ? miscPlants : 0);
         }
 
         int totalRedstoneLogic() {
@@ -1532,7 +1607,7 @@ public final class DeepScanModule extends Module implements HudOverlay {
 
         boolean mineshaftLike() {
             return normalRails >= 3 && (cobwebs >= 1 || fences >= 4)
-                    && poweredRails == 0 && shulkers == 0 && hoppers <= 1 && totalFarmPlants() < 6;
+                    && poweredRails == 0 && shulkers == 0 && hoppers <= 1 && effectiveFarmPlants() < 6;
         }
 
         boolean trialLike() {
@@ -1556,7 +1631,9 @@ public final class DeepScanModule extends Module implements HudOverlay {
                 a.caneBamboo += s.caneBamboo();
                 a.melonPumpkin += s.melonPumpkin();
                 a.stems += s.stems();
-                a.kelp += s.kelp();
+                a.roofedKelp += s.roofedKelp();
+                a.openKelp += s.openKelp();
+                a.seagrass += s.seagrass();
                 a.cactus += s.cactus();
                 a.miscPlants += s.miscPlants();
                 a.waterBlocks += s.waterBlocks();
